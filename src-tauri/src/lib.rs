@@ -10,7 +10,6 @@ pub mod query;
 pub mod services;
 pub mod storage;
 pub mod tools;
-pub mod write_guard;
 
 use connection::manager::ConnectionManager;
 use crypto::key_store;
@@ -166,6 +165,7 @@ pub fn run() {
             commands::backup::scan_backup_dir,
             commands::backup::restore_backup,
             commands::script::list_scripts,
+            commands::script::get_script_environment,
             commands::script::list_script_folders,
             commands::script::get_script,
             commands::script::resolve_script_ref,

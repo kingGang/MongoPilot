@@ -14,7 +14,14 @@ import {
   extractPureHelpers,
   needsPreEvaluation,
   preEvaluateStatement,
+  type ScriptEnvironment,
 } from "@/utils/query-preeval";
+
+async function resolveScriptEnvironment(...sources: string[]): Promise<ScriptEnvironment> {
+  if (!sources.some((source) => /\bprocess\b/.test(source))) return {};
+  // Failure must stop execution rather than silently selecting a fallback database.
+  return invoke<ScriptEnvironment>("get_script_environment");
+}
 
 /** load("...") 引用是不是绝对文件系统路径 (Windows 盘符 / UNC / Unix 绝对路径) */
 function isFilesystemPath(p: string): boolean {
@@ -69,7 +76,8 @@ async function resolveQueryText(fullContent: string, statement: string): Promise
   if (!needsPreEvaluation(fullContent)) return statement;
   try {
     const loadedHelpers = await readLoadedHelpers(fullContent, new Set(), 0);
-    return preEvaluateStatement(fullContent, statement, loadedHelpers);
+    const environment = await resolveScriptEnvironment(fullContent, statement, loadedHelpers);
+    return preEvaluateStatement(fullContent, statement, loadedHelpers, environment);
   } catch {
     return statement;
   }
@@ -552,6 +560,7 @@ export const useEditorStore = defineStore("editor", () => {
       const loaded = await readLoadedHelpers(sourceContent, new Set(), 0);
       const loadedHelpers =
         text.trim() === sourceContent.trim() ? loaded : extractPureHelpers(loaded);
+      const environment = await resolveScriptEnvironment(codeToRun, loadedHelpers);
       // 每次调用前检查取消, 防止 Stop 后继续发送后续读写。
       const runRead = async (statement: string) => {
         if (rt.aborted) throw new Error("已取消");
@@ -587,6 +596,7 @@ export const useEditorStore = defineStore("editor", () => {
         runRead,
         runWrite,
         database,
+        environment,
       );
       if (rt.aborted) return;
 

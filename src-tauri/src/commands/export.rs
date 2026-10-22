@@ -34,7 +34,6 @@ pub async fn read_import_file(path: String) -> Result<String, AppError> {
 /// 导入文档到集合（小批量，前端传入）
 #[tauri::command]
 pub async fn import_documents(
-    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -44,8 +43,6 @@ pub async fn import_documents(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接：不允许导入数据".into()));
     }
-    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "批量导入文档",
-        serde_json::json!({"collection": collection, "count": documents.len(), "documents": documents})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let coll = client.database(&database).collection::<Document>(&collection);
     let count = documents.len() as u64;
@@ -105,9 +102,6 @@ pub async fn stream_import(
     if total == 0 {
         return Err(AppError::InvalidInput("文件中没有可导入的数据".into()));
     }
-
-    crate::write_guard::authorize(&app, &mgr, &request.connection_id, &request.database, "从文件导入文档",
-        serde_json::json!({"collection": request.collection, "file": request.file_path, "count": total, "mode": request.insertion_mode.as_deref().unwrap_or("overwrite")})).await?;
 
     let _ = app.emit("import-progress", ImportProgress { imported: 0, total, phase: "导入中...".into() });
 

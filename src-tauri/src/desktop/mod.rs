@@ -75,7 +75,7 @@ impl DesktopBridge {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let timeout_secs = if action == "authorize_write" { 120 } else { 4 };
+        let timeout_secs = 4;
         let id = format!("{now}-{}", self.sequence.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);

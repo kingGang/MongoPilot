@@ -35,6 +35,51 @@ function backend() {
 }
 
 describe("script compatibility regressions", () => {
+  it("process.env 使用独立快照, 缺失变量为 undefined 且不读取宿主 process", async () => {
+    const { run } = backend();
+    const environment = { MALL_DB: "archive" };
+    const script =
+      'print(process.env.MALL_DB); print(process.env.MONGOPILOT_MISSING ?? "fallback"); process.env.MALL_DB = "changed";';
+    const first = await collectScriptOps(script, "", run, undefined, "", environment);
+    const second = await collectScriptOps(
+      "print(process.env.MALL_DB);",
+      "",
+      run,
+      undefined,
+      "",
+      environment,
+    );
+    expect(first.error).toBeNull();
+    expect(first.output).toEqual(["archive", "fallback"]);
+    expect(second.output).toEqual(["archive"]);
+    expect(environment.MALL_DB).toBe("archive");
+    const empty = await collectScriptOps("print(process.env.PATH === undefined);", "", run);
+    expect(empty.output).toEqual(["true"]);
+  });
+
+  it("预求值和 load helper 共用传入的 process.env", async () => {
+    const environment = { MALL_DB: "archive" };
+    expect(
+      preEvaluateStatement(
+        'const name = process.env.MALL_DB || "mall_db";',
+        "db.getSiblingDB(name).c.find({})",
+        "",
+        environment,
+      ),
+    ).toBe('db.getSiblingDB("archive").c.find({})');
+    const { run, seen } = backend();
+    const result = await collectScriptOps(
+      "db.getSiblingDB(name).c.findOne({});",
+      'const name = process.env.MALL_DB || "mall_db";',
+      run,
+      undefined,
+      "",
+      environment,
+    );
+    expect(result.error).toBeNull();
+    expect(seen).toEqual(['db.getSiblingDB("archive").c.findOne({})']);
+  });
+
   it.each([
     ["print(db.c.findOne({}).n);", ["7"]],
     ["print(db.c.insertOne({}).insertedId.str);", ["507f1f77bcf86cd799439011"]],

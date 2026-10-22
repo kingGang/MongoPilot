@@ -5,6 +5,14 @@ use tauri::State;
 use crate::error::AppError;
 use crate::storage::script_repo::{self, ScriptFolderRow, ScriptRow};
 
+/// A per-run snapshot for the user's shell script. Never persist or log values.
+#[tauri::command]
+pub fn get_script_environment() -> std::collections::HashMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveScriptInput {

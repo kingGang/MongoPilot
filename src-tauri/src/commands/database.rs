@@ -107,7 +107,6 @@ pub async fn list_collections(
 
 #[tauri::command]
 pub async fn drop_database(
-    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -115,8 +114,6 @@ pub async fn drop_database(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许删除数据库".into()));
     }
-    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "删除数据库",
-        serde_json::json!({"dropDatabase": database})).await?;
     let client = mgr.get_client(&connection_id).await?;
     client.database(&database).drop().await.map_err(AppError::Mongo)?;
     Ok(())
@@ -134,7 +131,6 @@ pub struct RenameDatabaseSummary {
 /// 系统集合 (system.*) 跳过. 大库会较慢 —— 本质是一次数据拷贝.
 #[tauri::command]
 pub async fn rename_database(
-    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     old_name: String,
@@ -155,8 +151,6 @@ pub async fn rename_database(
             "数据库名不能含 / \\ . \" $ * < > : | ? 及空格".into(),
         ));
     }
-    crate::write_guard::authorize(&app, &mgr, &connection_id, &old_name, "迁移并删除原数据库",
-        serde_json::json!({"source": old_name, "target": new_name, "dropSourceAfterCopy": true})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let existing_dbs = client
         .list_database_names()

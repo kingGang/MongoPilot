@@ -15,8 +15,12 @@ import { Parser } from "acorn";
  * 用户运行的是自己的代码, 不涉及不可信输入, 与 mongosh 行为一致.
  */
 
-/** shell 类型 / Node Buffer 的 stub —— 预求值和脚本模式共用 */
+export type ScriptEnvironment = Record<string, string>;
+
+/** shell 类型 / Node 全局的兼容层 —— 预求值和脚本模式共用 */
 const TYPE_STUBS = `
+// 每次执行使用独立快照; 不读取 webview/测试进程的全局 process, 也不修改宿主环境。
+const process = { env: Object.assign(Object.create(null), __environment__) };
 // 一律用 function 而不是箭头: mongosh 里 new 可有可无 (new ISODate() / new ObjectId()),
 // 箭头函数不能当构造器, 会报 "is not a constructor"。
 // 返回对象的构造器带不带 new 结果都一样; 返回数字的用 new.target 包一层 Number 对象
@@ -457,6 +461,7 @@ export function preEvaluateStatement(
   fullContent: string,
   statement: string,
   loadedHelpers = "",
+  environment: ScriptEnvironment = {},
 ): string {
   // load() 引入的文件也可能含 db.* 语句, 一并 strip 掉, 只留定义
   const loadedCode = loadedHelpers ? stripDbStatements(loadedHelpers) : "";
@@ -506,10 +511,10 @@ ${statement}
 
   try {
     // eslint-disable-next-line no-new-func
-    const fn = new Function("__onCapture__", body);
+    const fn = new Function("__onCapture__", "__environment__", body);
     fn((c: Captured) => {
       holder.cap = c;
-    });
+    }, environment);
   } catch (e) {
     // helperCode 解析/执行失败时 fallback 到原 statement, 同时把错误打到 DevTools.
     console.warn("[preEvaluateStatement] eval failed, falling back to raw statement:", e);
@@ -1490,6 +1495,7 @@ export async function collectScriptOps(
   runRead: ScriptReadRunner,
   runWrite?: ScriptWriteRunner,
   database = "",
+  environment: ScriptEnvironment = {},
 ): Promise<ScriptRunResult> {
   const merged = `${prepareShellScript(loadedHelpers)}\n${prepareShellScript(fullContent)}`;
   const code = awaitifyDbCalls(merged);
@@ -1747,8 +1753,15 @@ return { ops: __ops__, output: __out__, error: __err__, value: __value__ };
       ...args: string[]
     ) => (...a: unknown[]) => Promise<unknown>;
     // eslint-disable-next-line new-cap
-    const fn = new AsyncFunction("__WRITE__", "__runRead__", "__runWrite__", "__database__", body);
-    const result = (await fn(WRITE_METHODS, runRead, runWrite, database)) as {
+    const fn = new AsyncFunction(
+      "__WRITE__",
+      "__runRead__",
+      "__runWrite__",
+      "__database__",
+      "__environment__",
+      body,
+    );
+    const result = (await fn(WRITE_METHODS, runRead, runWrite, database, environment)) as {
       ops?: unknown;
       output?: unknown;
       error?: unknown;

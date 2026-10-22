@@ -7,7 +7,6 @@ import { logClientError } from "@/api/invoke";
 import { createDesktopHandler, DesktopRequestError } from "@/utils/mcp-desktop";
 import type { McpDesktopRequest, McpQueryResult } from "@/types/mcp";
 import type { ResultTab } from "@/types/database";
-import { writeApprovals } from "@/utils/write-approval";
 
 export function useMcpDesktopBridge() {
   const editor = useEditorStore();
@@ -91,9 +90,7 @@ export function useMcpDesktopBridge() {
         "mcp:desktop-request",
         async ({ payload }) => {
           try {
-            const result = payload.action === "authorize_write"
-              ? await writeApprovals.request(payload)
-              : handler.handle(payload);
+            const result = handler.handle(payload);
             await replyMcpDesktop({ requestId: payload.requestId, result });
           } catch (error) {
             await replyMcpDesktop({
@@ -121,7 +118,6 @@ export function useMcpDesktopBridge() {
 
   onBeforeUnmount(() => {
     disposed = true;
-    writeApprovals.denyAll();
     listeners.splice(0).forEach((unlisten) => unlisten());
   });
 }

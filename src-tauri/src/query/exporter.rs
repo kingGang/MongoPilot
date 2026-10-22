@@ -740,7 +740,7 @@ pub async fn analyze_fields(
 
 fn ensure_read_query(database: &str, query: &str) -> Result<(), AppError> {
     if super::executor::write_target(database, query)?.is_some() {
-        return Err(AppError::InvalidInput("导出和字段扫描仅支持只读查询；写操作请在编辑器逐次授权执行".into()));
+        return Err(AppError::InvalidInput("导出和字段扫描仅支持只读查询；写操作请在编辑器手动执行".into()));
     }
     Ok(())
 }
@@ -751,7 +751,7 @@ mod tests {
     use mongodb::bson::DateTime;
 
     #[test]
-    fn exporting_cannot_execute_an_unauthorized_write_pipeline() {
+    fn exporting_rejects_write_pipelines() {
         assert!(ensure_read_query("shop", "db.items.find({})").is_ok());
         assert!(ensure_read_query("shop", "db.items.aggregate([{$match:{}}])").is_ok());
         for query in [r#"db.items.aggregate([{$out:"archive"}])"#,

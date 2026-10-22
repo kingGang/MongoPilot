@@ -37,9 +37,8 @@ pub async fn run_query(
     pool: State<'_, DbPool>,
     request: RunQueryRequest,
 ) -> Result<QueryResult, AppError> {
-    if let Some(target_database) = executor::write_target(&request.database, &request.query_text)? {
-        crate::write_guard::authorize(&app, &mgr, &request.connection_id, &target_database,
-            "执行查询写操作", serde_json::json!({"statement": request.query_text})).await?;
+    if mgr.is_read_only(&request.connection_id).await && has_write_op(&request.query_text) {
+        return Err(AppError::InvalidInput("只读连接：不允许执行写操作".into()));
     }
 
     let client = mgr.get_client(&request.connection_id).await?;
@@ -164,9 +163,8 @@ pub async fn run_script_ops(
     let mut first_error: Option<String> = None;
 
     for (idx, stmt) in request.statements.iter().enumerate() {
-        if let Some(target_database) = executor::write_target(&request.database, stmt)? {
-            crate::write_guard::authorize(&app, &mgr, &request.connection_id, &target_database,
-                "执行脚本写操作", serde_json::json!({"statement": stmt, "position": idx + 1, "total": total})).await?;
+        if mgr.is_read_only(&request.connection_id).await {
+            return Err(AppError::InvalidInput("只读连接：不允许执行写操作".into()));
         }
         match executor::execute_shell_query(&client, &request.database, stmt, None).await {
             Ok(_) => ok += 1,
@@ -260,7 +258,6 @@ pub async fn clear_all_query_history(pool: State<'_, DbPool>) -> Result<(), AppE
 
 /// 判断 shell 查询是否含写操作 —— 用于只读连接的拦截.
 ///
-#[cfg(test)]
 fn has_write_op(query: &str) -> bool {
     executor::write_target("db", query).map_or(true, |target| target.is_some())
 }

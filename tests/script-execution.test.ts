@@ -54,6 +54,54 @@ beforeEach(() => {
 });
 
 describe("editor script execution", () => {
+  it.each([
+    [{}, "mall_db"],
+    [{ MALL_DB: "business" }, "business"],
+    [{ MALL_CMS_DB: "cms", MALL_DB: "business" }, "cms"],
+    [{ MALL_ADMIN_DB: "admin", MALL_CMS_DB: "cms", MALL_DB: "business" }, "admin"],
+  ])("环境变量迁移脚本使用实际目标库: %j", async (environment, target) => {
+    vi.mocked(invoke).mockResolvedValue(environment);
+    vi.mocked(runQuery).mockImplementation(async (_connection, _database, stmt) => {
+      if (stmt.includes("getCollectionNames()")) return result([]);
+      return result([{ ok: 1 }]);
+    });
+    const { store, id, tab } = editor(`
+const exportDBName = process.env.MALL_ADMIN_DB || process.env.MALL_CMS_DB || process.env.MALL_DB || "mall_db";
+const exportDB = db.getSiblingDB(exportDBName);
+for (const name of ["export_task", "order_export_file"]) {
+  if (!exportDB.getCollectionNames().includes(name)) exportDB.createCollection(name);
+}
+exportDB.export_task.createIndex({task_id:1}, {unique:true, name:"uk_task_id"});
+exportDB.export_task.createIndex({task_type:1,status:1,created_at:1,_id:1}, {name:"idx_export_pending"});
+exportDB.export_task.createIndex({task_type:1,status:1,lease_until:1}, {name:"idx_export_lease"});
+exportDB.export_task.createIndex({admin_id:1,created_at:-1,_id:-1}, {name:"idx_export_owner_created"});
+exportDB.order_export_file.createIndex({expires_at:1}, {expireAfterSeconds:0, name:"ttl_order_export_file"});
+print("0057: order export schema ready; no business data or historical task status changed");
+`);
+    await store.executeQuery(id);
+    expect(invoke).toHaveBeenCalledWith("get_script_environment");
+    expect(tab.resultTabs.find((result) => result.kind === "find")?.error).toBeNull();
+    const statements = vi.mocked(runQuery).mock.calls.map((call) => call[2]);
+    expect(statements).toHaveLength(9);
+    expect(statements.every((stmt) => stmt.startsWith(`db.getSiblingDB("${target}")`))).toBe(true);
+    expect(statements.filter((stmt) => stmt.includes("createCollection("))).toHaveLength(2);
+    expect(statements.filter((stmt) => stmt.includes("createIndex("))).toHaveLength(5);
+    expect(statements.at(-1)).toContain('"expireAfterSeconds":0');
+    expect(consoleOutput(tab)).toEqual([
+      "0057: order export schema ready; no business data or historical task status changed",
+    ]);
+  });
+
+  it("环境变量读取失败时停止, 不把写操作发到默认数据库", async () => {
+    vi.mocked(invoke).mockRejectedValue(new Error("environment unavailable"));
+    const { store, id, tab } = editor(
+      'const target = process.env.MALL_DB || "mall_db"; db.getSiblingDB(target).c.insertOne({});',
+    );
+    await store.executeQuery(id);
+    expect(tab.resultTabs[0].error).toContain("environment unavailable");
+    expect(runQuery).not.toHaveBeenCalled();
+  });
+
   it.each(["executeQuery", "executeAll"] as const)("%s 保留同一行的每条语句", async (action) => {
     vi.mocked(runQuery).mockResolvedValue(result([{ acknowledged: true }]));
     const { store, id } = editor("db.c.insertOne({_id:1}); db.c.insertOne({_id:2});");

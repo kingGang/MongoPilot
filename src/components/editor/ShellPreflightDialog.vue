@@ -52,14 +52,12 @@ async function probe() {
   try {
     const values = await invoke<ProbeResult[]>("probe_shell_filters", {
       connectionId: snapshot.connectionId,
-      probes: candidates.value
-        .slice(0, 20)
-        .map((op) => ({
-          id: op.id,
-          database: op.database,
-          collection: op.collection,
-          filter: op.filter,
-        })),
+      probes: candidates.value.slice(0, 20).map((op) => ({
+        id: op.id,
+        database: op.database,
+        collection: op.collection,
+        filter: op.filter,
+      })),
     });
     if (token === generation) results.value = Object.fromEntries(values.map((v) => [v.id, v]));
   } catch (e) {
@@ -113,11 +111,11 @@ function boundary(op: ShellBoundary) {
         <n-alert type="info" style="margin-bottom: 12px"
           >分析的是打开窗口时的{{
             snapshot.selection ? "选区" : "完整脚本"
-          }}快照。静态分析不运行脚本；可选检查仅执行有时限的只读计数和等价筛选计划。预估不授予写入权限。</n-alert
+          }}快照。静态分析不运行脚本；可选检查仅执行有时限的只读计数和等价筛选计划。</n-alert
         >
         <p>
           {{ snapshot.connectionName }} · {{ snapshot.database || "未选数据库" }} ·
-          {{ snapshot.readOnly ? "只读连接：写入将被拒绝" : "写入仍须逐次授权" }}
+          {{ snapshot.readOnly ? "只读连接：写入将被拒绝" : "可写连接：点击 Run 执行脚本" }}
         </p>
         <p>
           识别到 {{ report.operations.length }} 处潜在调用，其中

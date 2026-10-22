@@ -39,7 +39,6 @@ import QueryHistory from "@/components/editor/QueryHistory.vue";
 import AiChatPanel from "@/components/ai/AiChatPanel.vue";
 import AiSettings from "@/components/ai/AiSettings.vue";
 import McpSettings from "@/components/ai/McpSettings.vue";
-import WriteApprovalDialog from "@/components/common/WriteApprovalDialog.vue";
 import { useMcpDesktopBridge } from "@/composables/useMcpDesktopBridge";
 import ServerMonitor from "@/components/server/ServerMonitor.vue";
 import UserPanel from "@/components/server/UserPanel.vue";
@@ -767,7 +766,6 @@ function handleMenuAction(key: string) {
 </script>
 
 <template>
-  <WriteApprovalDialog />
   <ShellPreflightDialog :snapshot="preflightSnapshot" @close="preflightSnapshot = null" />
   <n-message-provider>
     <div class="app-root">

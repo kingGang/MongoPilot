@@ -90,7 +90,6 @@ pub async fn list_users(
 
 #[tauri::command]
 pub async fn create_user(
-    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -99,8 +98,6 @@ pub async fn create_user(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许创建用户".into()));
     }
-    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "创建数据库用户",
-        serde_json::json!({"username": request.username, "roles": request.roles, "password": "[已设置，不显示密码]"})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let db = client.database(&database);
 
@@ -123,7 +120,6 @@ pub async fn create_user(
 
 #[tauri::command]
 pub async fn drop_user(
-    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -132,8 +128,6 @@ pub async fn drop_user(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许删除用户".into()));
     }
-    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "删除数据库用户",
-        serde_json::json!({"username": username})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let db = client.database(&database);
 
@@ -164,7 +158,6 @@ pub async fn get_profiler_status(
 
 #[tauri::command]
 pub async fn set_profiler_level(
-    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -174,8 +167,6 @@ pub async fn set_profiler_level(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许修改 Profiler 配置".into()));
     }
-    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "修改数据库 Profiler",
-        serde_json::json!({"level": level, "slowMs": slow_ms})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let db = client.database(&database);
 
