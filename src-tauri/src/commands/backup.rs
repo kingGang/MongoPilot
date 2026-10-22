@@ -33,6 +33,8 @@ pub async fn restore_backup(
     if mgr.is_read_only(&request.connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许恢复数据".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &request.connection_id, &request.target_database, "恢复备份（可能覆盖或删除目标数据）",
+        serde_json::json!(request)).await?;
     let client = mgr.get_client(&request.connection_id).await?;
     backup::run_restore(&client, &app, &request).await
 }

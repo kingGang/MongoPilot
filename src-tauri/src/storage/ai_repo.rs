@@ -1,8 +1,7 @@
 //! AI 会话 + 消息 + facts 持久化.
 //!
-//! 消息 payload 是**已序列化的 AgentMessage JSON**, repo 层不解析 —— 前端 store 直接把
-//! `AgentMessage` 结构 JSON.stringify 传下来, 读取时前端 JSON.parse 回结构. 这样后端不需要
-//! 跟踪 AgentMessage schema 的每一次演进, 消息字段变了也不用改 migration.
+//! 消息 payload 是已序列化的 AgentMessage JSON，repo 层不解析。
+//! Rust 任务运行时保存消息，前端读取历史并展示流式事件；兼容旧版消息结构。
 
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};

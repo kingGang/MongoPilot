@@ -42,9 +42,19 @@ function num(v: unknown): number {
   return 0;
 }
 
-const executionStats = computed<Record<string, unknown> | null>(() => {
+const explainBody = computed<Record<string, unknown>>(() => {
   const r = props.explainResult as Record<string, unknown>;
-  return (r.executionStats as Record<string, unknown>) || null;
+  if (r.executionStats || r.queryPlanner) return r;
+  const stages = r.stages as Record<string, unknown>[] | undefined;
+  return (stages?.find((s) => s.$cursor)?.$cursor as Record<string, unknown>) || r;
+});
+const executionStats = computed<Record<string, unknown> | null>(() =>
+  (explainBody.value.executionStats as Record<string, unknown>) || null,
+);
+const winningPlan = computed<StageNode | null>(() => {
+  const planner = explainBody.value.queryPlanner as Record<string, unknown> | undefined;
+  const plan = planner?.winningPlan as StageNode | undefined;
+  return (plan?.queryPlan as StageNode) || plan || null;
 });
 
 const docsReturned = computed(() => num(executionStats.value?.nReturned));
@@ -74,7 +84,7 @@ function flattenStages(root: StageNode | null): StageNode[] {
 }
 
 const stages = computed<StageNode[]>(() => {
-  const root = (executionStats.value?.executionStages as StageNode) || null;
+  const root = (executionStats.value?.executionStages as StageNode) || winningPlan.value;
   return flattenStages(root);
 });
 
@@ -149,9 +159,9 @@ function isIxscan(s: StageNode) { return s.stage === "IXSCAN"; }
 <template>
   <div class="explain-view">
     <!-- 顶部汇总 -->
-    <div class="section-header">Query Execution Statistics of the Winning Plan</div>
+    <div class="section-header">{{ executionStats ? "Query Execution Statistics of the Winning Plan" : "Query Plan · 未执行统计" }}</div>
     <div class="summary-grid">
-      <div class="summary-col">
+      <div v-if="executionStats" class="summary-col">
         <div class="summary-row">
           <n-icon class="info-icon"><InfoIcon /></n-icon>
           <span class="label">Documents Returned:</span>
@@ -169,19 +179,19 @@ function isIxscan(s: StageNode) { return s.stage === "IXSCAN"; }
         </div>
       </div>
       <div class="summary-col">
-        <div class="summary-row">
+        <div v-if="executionStats" class="summary-row">
           <n-icon class="info-icon"><InfoIcon /></n-icon>
           <span class="label">Actual Query Execution Time (ms):</span>
           <span class="badge blue">{{ execTimeMs }} ms</span>
         </div>
         <div class="summary-row">
           <n-icon class="info-icon"><InfoIcon /></n-icon>
-          <span class="label">Sorted in Memory:</span>
+          <span class="label">{{ executionStats ? "Sorted in Memory:" : "Plan Contains Sort:" }}</span>
           <span class="value">{{ sortedInMemory }}</span>
         </div>
         <div class="summary-row">
           <n-icon class="info-icon"><InfoIcon /></n-icon>
-          <span class="label">Query used the following index:</span>
+          <span class="label">{{ executionStats ? "Query used the following index:" : "Query plan index:" }}</span>
           <span v-if="winningIndex" class="index-tag">
             <span class="index-kind">REGULAR</span>
             <n-icon class="info-inline"><InfoIcon /></n-icon>
@@ -200,7 +210,7 @@ function isIxscan(s: StageNode) { return s.stage === "IXSCAN"; }
             <n-icon class="stage-icon"><StageIcon /></n-icon>
             <span class="stage-name">STAGE: {{ stage.stage }}</span>
           </div>
-          <div class="stage-metrics">
+          <div v-if="executionStats" class="stage-metrics">
             <span class="label">nReturned:</span>
             <span class="badge green">{{ num(stage.nReturned) }}</span>
             <span class="label ml">Execution Time:</span>

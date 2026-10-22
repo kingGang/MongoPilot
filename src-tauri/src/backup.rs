@@ -630,7 +630,7 @@ pub fn scan_backup_dir(path: &str) -> Result<BackupDirInfo, AppError> {
 //  恢复
 // =====================================================================
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreRequest {
     pub connection_id: String,

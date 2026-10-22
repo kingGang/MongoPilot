@@ -66,7 +66,7 @@ fn config_to_row(config: &ConnectionConfig) -> Result<ConnectionRow, AppError> {
 }
 
 /// Convert a ConnectionRow into a ConnectionConfig, decrypting password fields.
-fn row_to_config(row: &ConnectionRow) -> Result<ConnectionConfig, AppError> {
+pub(crate) fn row_to_config(row: &ConnectionRow) -> Result<ConnectionConfig, AppError> {
     let passphrase = key_store::key();
 
     let password = row

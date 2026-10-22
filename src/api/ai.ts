@@ -1,4 +1,6 @@
 import { invoke } from "./invoke";
+import { Channel } from "@tauri-apps/api/core";
+import type { AgentContext, AgentEvent, CapabilityReport } from "@/types/ai";
 import type {
   AiSettings,
   ChatMessage,
@@ -97,6 +99,40 @@ export async function aiChat(messages: ChatMessage[]): Promise<string> {
 /** Agent 一轮: 传完整对话历史 + 工具定义, 返回模型文本回复 / 工具调用请求 */
 export async function aiAgentTurn(messages: AgentMessage[], tools: ToolDef[]): Promise<AiTurn> {
   return invoke<AiTurn>("ai_agent_turn", { messages, tools });
+}
+
+export function runAiAgent(
+  request: {
+    runId: string;
+    conversationId: string;
+    title: string;
+    text: string;
+    context: AgentContext;
+    uiTools: ToolDef[];
+  },
+  onEvent: (event: AgentEvent) => void,
+) {
+  const channel = new Channel<AgentEvent>();
+  channel.onmessage = onEvent;
+  return invoke<{ status: string }>("run_ai_agent", { request, onEvent: channel });
+}
+export function cancelAiAgent(runId: string) {
+  return invoke<void>("cancel_ai_agent", { runId });
+}
+export function replyAiTool(reply: {
+  runId: string;
+  callId: string;
+  content: string;
+  isError: boolean;
+  context: AgentContext | null;
+}) {
+  return invoke<void>("reply_ai_tool", { reply });
+}
+export function listAiModels(settings: AiSettings) {
+  return invoke<{ id: string; name: string }[]>("list_ai_models", { settings });
+}
+export function testAiSettings(settings: AiSettings) {
+  return invoke<CapabilityReport>("test_ai_settings", { settings });
 }
 
 export async function nl2query(

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use mongodb::bson::{doc, Document, Bson};
 use mongodb::Client;
 use serde::Serialize;
@@ -35,11 +35,16 @@ pub async fn analyze_schema(
     collection: &str,
     sample_size: i64,
 ) -> Result<SchemaInfo, AppError> {
+    if !(1..=1000).contains(&sample_size) {
+        return Err(AppError::InvalidInput("采样数量必须在 1–1000 之间".into()));
+    }
     let coll = client.database(database).collection::<Document>(collection);
 
     // 采样文档
     let pipeline = vec![doc! { "$sample": { "size": sample_size } }];
-    let mut cursor = coll.aggregate(pipeline).await.map_err(AppError::Mongo)?;
+    let mut cursor = coll.aggregate(pipeline)
+        .max_time(std::time::Duration::from_secs(5))
+        .await.map_err(AppError::Mongo)?;
 
     let mut field_stats: HashMap<String, FieldStats> = HashMap::new();
     let mut total = 0i64;
@@ -48,7 +53,7 @@ pub async fn analyze_schema(
     while let Some(doc) = cursor.next().await {
         let doc = doc.map_err(AppError::Mongo)?;
         total += 1;
-        collect_fields(&doc, "", &mut field_stats);
+        collect_fields(&doc, "", &mut field_stats, &mut HashSet::new());
     }
 
     let mut fields: Vec<FieldInfo> = field_stats
@@ -89,7 +94,7 @@ struct FieldStats {
     samples: Vec<String>,
 }
 
-fn collect_fields(doc: &Document, prefix: &str, stats: &mut HashMap<String, FieldStats>) {
+fn collect_fields(doc: &Document, prefix: &str, stats: &mut HashMap<String, FieldStats>, seen: &mut HashSet<String>) {
     for (key, value) in doc {
         let full_key = if prefix.is_empty() {
             key.clone()
@@ -103,7 +108,7 @@ fn collect_fields(doc: &Document, prefix: &str, stats: &mut HashMap<String, Fiel
             samples: Vec::new(),
         });
 
-        entry.count += 1;
+        if seen.insert(full_key.clone()) { entry.count += 1; }
         let type_name = bson_type_name(value);
         *entry.types.entry(type_name).or_insert(0) += 1;
 
@@ -116,13 +121,13 @@ fn collect_fields(doc: &Document, prefix: &str, stats: &mut HashMap<String, Fiel
 
         // 递归嵌套文档
         if let Bson::Document(nested) = value {
-            collect_fields(nested, &full_key, stats);
+            collect_fields(nested, &full_key, stats, seen);
         } else if let Bson::Array(arr) = value {
             // 数组内嵌文档: 子字段按 Mongo 点路径规则归并到 `attachment.id` 这类 key,
             // 编辑器里 "$attachment." 的二级补全靠它; 每个数组只采前几个元素控制成本
             for item in arr.iter().take(5) {
                 if let Bson::Document(nested) = item {
-                    collect_fields(nested, &full_key, stats);
+                    collect_fields(nested, &full_key, stats, seen);
                 }
             }
         }

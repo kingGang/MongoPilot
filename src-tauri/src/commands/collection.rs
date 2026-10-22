@@ -37,7 +37,7 @@ pub struct IndexInfo {
     pub sparse: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateIndexOptions {
     pub unique: Option<bool>,
@@ -50,6 +50,7 @@ pub struct CreateIndexOptions {
 
 #[tauri::command]
 pub async fn create_collection(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -58,6 +59,8 @@ pub async fn create_collection(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许创建集合".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "创建集合",
+        serde_json::json!({"collection": collection_name})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let db = client.database(&database);
     db.create_collection(&collection_name)
@@ -68,6 +71,7 @@ pub async fn create_collection(
 
 #[tauri::command]
 pub async fn drop_collection(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -76,6 +80,8 @@ pub async fn drop_collection(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许删除集合".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "删除集合",
+        serde_json::json!({"collection": collection_name})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let coll = client
         .database(&database)
@@ -132,6 +138,7 @@ pub(crate) async fn copy_collection_contents(
 /// 重命名集合: `renameCollection` (admin 库命令). 同库内改名, 瞬时完成.
 #[tauri::command]
 pub async fn rename_collection(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -148,6 +155,8 @@ pub async fn rename_collection(
     if old_name == new_name {
         return Err(AppError::InvalidInput("新集合名不能与原名相同".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "重命名集合",
+        serde_json::json!({"source": old_name, "target": new_name, "dropTarget": drop_target.unwrap_or(false)})).await?;
     let client = mgr.get_client(&connection_id).await?;
     // renameCollection 必须对 admin 库执行, 命名空间用 "db.coll" 全称.
     client
@@ -165,6 +174,7 @@ pub async fn rename_collection(
 /// 复制/克隆集合: 把文档 + 索引拷到同库下一个新集合. 返回复制的文档数.
 #[tauri::command]
 pub async fn duplicate_collection(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -180,6 +190,8 @@ pub async fn duplicate_collection(
     if source_name == target_name {
         return Err(AppError::InvalidInput("目标集合名不能与源集合相同".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "复制集合和索引",
+        serde_json::json!({"source": source_name, "target": target_name})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let db = client.database(&database);
     let existing = db.list_collection_names().await.map_err(AppError::Mongo)?;
@@ -200,6 +212,7 @@ pub async fn duplicate_collection(
 /// 清空集合: 删除全部文档, 保留集合与索引. 返回删除的文档数.
 #[tauri::command]
 pub async fn remove_all_documents(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -208,6 +221,8 @@ pub async fn remove_all_documents(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许清空集合".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "清空集合全部文档",
+        serde_json::json!({"collection": collection_name, "filter": {}})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let coll = client
         .database(&database)
@@ -281,6 +296,7 @@ pub async fn list_indexes(
 
 #[tauri::command]
 pub async fn create_index(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -291,6 +307,8 @@ pub async fn create_index(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许创建索引".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "创建索引",
+        serde_json::json!({"collection": collection_name, "keys": keys, "options": options})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let coll = client
         .database(&database)
@@ -326,6 +344,7 @@ pub async fn create_index(
 
 #[tauri::command]
 pub async fn drop_index(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -335,6 +354,8 @@ pub async fn drop_index(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许删除索引".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "删除索引",
+        serde_json::json!({"collection": collection_name, "index": index_name})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let coll = client
         .database(&database)
@@ -351,6 +372,7 @@ pub async fn drop_index(
 /// 注意: 单节点/独立 mongod 可用; 副本集/分片集群上 reIndex 已弃用并要求 stop 副本.
 #[tauri::command]
 pub async fn re_index(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -359,6 +381,8 @@ pub async fn re_index(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许重建索引".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "重建全部索引",
+        serde_json::json!({"collection": collection_name})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let db = client.database(&database);
     db.run_command(mongodb::bson::doc! { "reIndex": &collection_name })

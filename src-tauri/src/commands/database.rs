@@ -18,14 +18,7 @@ fn get_num(doc: &Document, key: &str) -> i64 {
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DatabaseInfo {
-    pub name: String,
-    pub size_on_disk: i64,
-    pub empty: bool,
-    pub collection_count: i64,
-}
+pub use crate::services::database::DatabaseInfo;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,29 +31,10 @@ pub struct CollectionInfo {
 
 #[tauri::command]
 pub async fn list_databases(
-    mgr: State<'_, ConnectionManager>,
+    service: State<'_, crate::services::database::DatabaseService>,
     connection_id: String,
 ) -> Result<Vec<DatabaseInfo>, AppError> {
-    let client = mgr.get_client(&connection_id).await?;
-    let dbs = client
-        .list_databases()
-        .await
-        .map_err(AppError::Mongo)?;
-
-    // 只返 name/sizeOnDisk, collectionCount 用 -1 表示"未加载" —— 让前端立刻能画树.
-    // 之前每个 DB fan-out 一次 list_collection_names, 高 RTT 网络下累计几秒等待, 是打开
-    // 连接后长时间转圈的主因. 现在改由前端在后台再调 count_database_collections 补数.
-    let result = dbs
-        .into_iter()
-        .map(|db| DatabaseInfo {
-            name: db.name,
-            size_on_disk: db.size_on_disk as i64,
-            empty: db.size_on_disk == 0,
-            collection_count: -1,
-        })
-        .collect();
-
-    Ok(result)
+    service.database_info(&connection_id).await
 }
 
 /// 并行取所有 DB 的集合数, 单次调用返回 { dbName -> collectionCount } 的 map.
@@ -133,6 +107,7 @@ pub async fn list_collections(
 
 #[tauri::command]
 pub async fn drop_database(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     database: String,
@@ -140,6 +115,8 @@ pub async fn drop_database(
     if mgr.is_read_only(&connection_id).await {
         return Err(AppError::InvalidInput("只读连接: 不允许删除数据库".into()));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &database, "删除数据库",
+        serde_json::json!({"dropDatabase": database})).await?;
     let client = mgr.get_client(&connection_id).await?;
     client.database(&database).drop().await.map_err(AppError::Mongo)?;
     Ok(())
@@ -157,6 +134,7 @@ pub struct RenameDatabaseSummary {
 /// 系统集合 (system.*) 跳过. 大库会较慢 —— 本质是一次数据拷贝.
 #[tauri::command]
 pub async fn rename_database(
+    app: tauri::AppHandle,
     mgr: State<'_, ConnectionManager>,
     connection_id: String,
     old_name: String,
@@ -177,6 +155,8 @@ pub async fn rename_database(
             "数据库名不能含 / \\ . \" $ * < > : | ? 及空格".into(),
         ));
     }
+    crate::write_guard::authorize(&app, &mgr, &connection_id, &old_name, "迁移并删除原数据库",
+        serde_json::json!({"source": old_name, "target": new_name, "dropSourceAfterCopy": true})).await?;
     let client = mgr.get_client(&connection_id).await?;
     let existing_dbs = client
         .list_database_names()

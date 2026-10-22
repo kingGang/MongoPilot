@@ -96,6 +96,7 @@ fn apply_auth_and_tls(opts: &mut ClientOptions, config: &ConnectionConfig) {
 }
 
 /// 持有活跃的 MongoDB 客户端连接，以连接配置 ID 为键。
+#[derive(Clone)]
 pub struct ConnectionManager {
     clients: Arc<RwLock<HashMap<String, Client>>>,
     tunnels: Arc<RwLock<HashMap<String, SshTunnel>>>,
@@ -129,7 +130,7 @@ impl ConnectionManager {
     /// 检查连接是否为只读
     pub async fn is_read_only(&self, id: &str) -> bool {
         let map = self.read_only.read().await;
-        *map.get(id).unwrap_or(&false)
+        *map.get(id).unwrap_or(&true)
     }
 
     /// 更新只读状态（保存配置后调用）

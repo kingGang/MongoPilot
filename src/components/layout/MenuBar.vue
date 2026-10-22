@@ -64,6 +64,7 @@ const menuOptions: MenuOption[] = [
       { type: "divider", key: "d4" },
       { label: "AI Assistant", key: "tools.ai" },
       { label: "AI Settings", key: "tools.ai-settings" },
+      { label: "MCP · 外部 AI 接入", key: "tools.mcp-settings" },
     ],
   },
   {

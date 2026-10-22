@@ -3,9 +3,14 @@ pub mod backup;
 pub mod commands;
 pub mod connection;
 pub mod crypto;
+pub mod desktop;
 pub mod error;
+pub mod mcp;
 pub mod query;
+pub mod services;
 pub mod storage;
+pub mod tools;
+pub mod write_guard;
 
 use connection::manager::ConnectionManager;
 use crypto::key_store;
@@ -32,8 +37,19 @@ pub fn run() {
             // (例如 ServerTree 立刻调 list_connections) 拿不到 State 而白屏.
             let pool = tauri::async_runtime::block_on(database::init_db(&app_data_dir))
                 .expect("数据库初始化失败");
+            let manager = ConnectionManager::new();
+            let service = services::database::DatabaseService::new(manager.clone(), pool.clone());
+            let bridge = desktop::DesktopBridge::new(Some(app.handle().clone()));
+            let registry = tools::ToolRegistry::new(service.clone(), bridge.clone());
+            let mcp = mcp::McpController::new(registry.clone(), pool.clone());
+            tauri::async_runtime::block_on(mcp.restore());
             app.manage(pool);
-            app.manage(ConnectionManager::new());
+            app.manage(manager);
+            app.manage(service);
+            app.manage(bridge);
+            app.manage(registry);
+            app.manage(mcp);
+            app.manage(ai::agent::AgentRuntime::default());
 
             // 窗口显示策略:
             //   - dev (debug_assertions): 立即 show, 避免 Vite HMR / dep-optimize 触发 reload
@@ -61,6 +77,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::logging::log_client_error,
+            commands::mcp::get_mcp_status,
+            commands::mcp::save_mcp_settings,
+            commands::mcp::get_mcp_client_configs,
+            commands::mcp::reply_mcp_desktop,
             commands::connection::list_connections,
             commands::connection::get_connection,
             commands::connection::save_connection,
@@ -77,6 +97,7 @@ pub fn run() {
             commands::database::drop_database,
             commands::database::rename_database,
             commands::query::run_query,
+            commands::preflight::probe_shell_filters,
             commands::query::run_script_ops,
             commands::query::get_query_history,
             commands::query::search_query_history,
@@ -126,6 +147,11 @@ pub fn run() {
             commands::ai::forget_ai_fact,
             commands::ai::ai_chat,
             commands::ai::ai_agent_turn,
+            commands::ai::run_ai_agent,
+            commands::ai::cancel_ai_agent,
+            commands::ai::reply_ai_tool,
+            commands::ai::list_ai_models,
+            commands::ai::test_ai_settings,
             commands::ai::nl2query,
             commands::ai::analyze_collection_schema,
             commands::ai::suggest_indexes,

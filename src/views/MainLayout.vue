@@ -30,6 +30,7 @@ import ConnectionDialog from "@/components/connection/ConnectionDialog.vue";
 import EditorTabs from "@/components/editor/EditorTabs.vue";
 import MonacoEditor from "@/components/editor/MonacoEditor.vue";
 import QueryToolbar from "@/components/editor/QueryToolbar.vue";
+import ShellPreflightDialog, { type PreflightSnapshot } from "@/components/editor/ShellPreflightDialog.vue";
 import VisualQueryBuilder from "@/components/editor/VisualQueryBuilder.vue";
 import AggregationBuilder from "@/components/editor/AggregationBuilder.vue";
 import ResultPanel from "@/components/result/ResultPanel.vue";
@@ -37,6 +38,9 @@ import ResultTabsBar from "@/components/result/ResultTabsBar.vue";
 import QueryHistory from "@/components/editor/QueryHistory.vue";
 import AiChatPanel from "@/components/ai/AiChatPanel.vue";
 import AiSettings from "@/components/ai/AiSettings.vue";
+import McpSettings from "@/components/ai/McpSettings.vue";
+import WriteApprovalDialog from "@/components/common/WriteApprovalDialog.vue";
+import { useMcpDesktopBridge } from "@/composables/useMcpDesktopBridge";
 import ServerMonitor from "@/components/server/ServerMonitor.vue";
 import UserPanel from "@/components/server/UserPanel.vue";
 import ProfilerPanel from "@/components/server/ProfilerPanel.vue";
@@ -62,11 +66,13 @@ const editorStore = useEditorStore();
 const dbStore = useDatabaseStore();
 const scriptStore = useScriptStore();
 const aiStore = useAiStore();
+useMcpDesktopBridge();
 
 const showDialog = ref(false);
 const editingConfig = ref<ConnectionConfig>(createDefaultConnection());
 const showHistory = ref(false);
 const showAiSettings = ref(false);
+const showMcpSettings = ref(false);
 const showServerMonitor = ref(false);
 const showUserPanel = ref(false);
 const showProfiler = ref(false);
@@ -398,6 +404,14 @@ async function handleDeleteConnection(id: string) {
 // 查询操作
 const runTrigger = ref(0);
 const formatTrigger = ref(0);
+const preflightSnapshot = ref<PreflightSnapshot | null>(null);
+function handlePreflight(tab: EditorTab) {
+  const selected = editorStore.getSelection(tab.id);
+  preflightSnapshot.value = { tabId: tab.id, connectionId: tab.connectionId,
+    connectionName: connStore.connections.find((c) => c.id === tab.connectionId)?.name || tab.connectionId,
+    database: tab.database, source: selected.trim() ? selected : tab.content, selection: !!selected.trim(),
+    readOnly: connStore.isReadOnly(tab.connectionId) };
+}
 
 /** 工具栏 Run 按钮 → 递增 trigger → MonacoEditor 内部读取选区并 emit run */
 function handleRunQuery() {
@@ -711,6 +725,9 @@ function handleMenuAction(key: string) {
     case "tools.ai-settings":
       showAiSettings.value = true;
       break;
+    case "tools.mcp-settings":
+      showMcpSettings.value = true;
+      break;
     case "tools.monitor":
       showServerMonitor.value = true;
       break;
@@ -750,6 +767,8 @@ function handleMenuAction(key: string) {
 </script>
 
 <template>
+  <WriteApprovalDialog />
+  <ShellPreflightDialog :snapshot="preflightSnapshot" @close="preflightSnapshot = null" />
   <n-message-provider>
     <div class="app-root">
       <MenuBar @action="handleMenuAction" />
@@ -795,6 +814,7 @@ function handleMenuAction(key: string) {
                         :collection="tab.collection"
                         :error="activeResultOf(tab)?.error ?? null"
                         @run="handleRunQuery"
+                        @preflight="handlePreflight(tab)"
                         @run-all="handleRunAll"
                         @stop="() => {
                           const rt = activeResultOf(tab);
@@ -939,6 +959,7 @@ function handleMenuAction(key: string) {
 
     <!-- AI 设置 -->
     <AiSettings v-model:show="showAiSettings" />
+    <McpSettings v-model:show="showMcpSettings" />
 
     <!-- 保存为脚本 (新脚本: 选名字 + 目录) -->
     <n-modal

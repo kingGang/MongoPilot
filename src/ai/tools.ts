@@ -1,14 +1,12 @@
 /**
  * AI agent 工具层
  *
- * 后端 `ai_agent_turn` 只做一次模型往返; agent 循环跑在前端 (stores/ai.ts),
- * 因为大部分工具是操作 UI 的 (连接、编辑器标签页、脚本库...).
- *
- * executeTool 不接收冻结的 context —— 每次调用都从 Pinia store **实时**读当前状态,
- * 这样 agent 在一轮里先 open_query_tab / switch_query_tab, 后续工具能看到最新状态.
+ * Rust 管理任务和数据库工具；此处只处理编辑器、交互和脚本库工具。
+ * 每个任务固定自己的目标标签页，显式切换工具才更新目标，用户切换焦点不影响任务。
  */
 import { invoke } from "@/api/invoke";
 import { Parser } from "acorn";
+import { watch } from "vue";
 import * as aiApi from "@/api/ai";
 import { useEditorStore } from "@/stores/editor";
 import { useConnectionStore } from "@/stores/connection";
@@ -158,8 +156,7 @@ export const AGENT_TOOLS: ToolDef[] = [
     name: "propose_editor_edit",
     description:
       "把当前激活标签页的内容替换成新内容。不会立即生效 —— 会以 diff 形式展示, 用户点 Accept 才应用。" +
-      "**这是你写查询/脚本的唯一方式** —— 你不能直接执行查询或写操作, 要让用户跑某条查询时, " +
-      "就用它把查询写进编辑器, 用户确认 Accept 后自己点 Run 运行。也用于修复语法、重构。" +
+      "结构化只读查询可用数据库工具验证；需要用户执行的脚本放进编辑器。也用于修复语法、重构。" +
       "content 必须是完整的新内容, 不是 diff 片段。",
     inputSchema: {
       type: "object",
@@ -218,7 +215,7 @@ export const AGENT_TOOLS: ToolDef[] = [
     name: "write_query",
     description:
       "把一条查询/语句**直接写进编辑器的代码输入框**, 让用户决定要不要运行。" +
-      "**你不能自己执行查询** —— 写进去后, 由用户自己点 Run 按钮执行 (或不执行)。" +
+      "只写入编辑器，不执行该脚本；结构化只读验证使用 find_documents / aggregate。" +
       "当前标签页为空就写进去, 已有内容则自动新开一个标签页, 不会覆盖用户的东西。",
     inputSchema: {
       type: "object",
@@ -323,6 +320,35 @@ export const AGENT_TOOLS: ToolDef[] = [
   },
 ];
 
+/** Only interaction tools are delegated by the Rust task runtime. */
+export const AGENT_UI_TOOLS = AGENT_TOOLS.filter(
+  (tool) =>
+    ![
+      "list_connections",
+      "open_connection",
+      "list_databases",
+      "list_collections",
+      "get_schema",
+    ].includes(tool.name),
+);
+
+export interface ToolUiContext {
+  tabId: string | null;
+  connectionId?: string | null;
+  database?: string | null;
+  collection?: string | null;
+  signature?: string;
+  isCancelled?: () => boolean;
+}
+export function editorSignature(tab: {
+  connectionId: string;
+  database: string;
+  collection: string;
+  content: string;
+}) {
+  return JSON.stringify([tab.connectionId, tab.database, tab.collection, tab.content]);
+}
+
 /** 把 id 或名称解析成连接配置 */
 function resolveConn(key: string) {
   const connStore = useConnectionStore();
@@ -330,12 +356,39 @@ function resolveConn(key: string) {
 }
 
 /** 执行一个工具调用, 返回喂回模型的文本结果 (永不抛错, 失败也返回文本) */
-export async function executeTool(name: string, input: Record<string, unknown>): Promise<string> {
-  const editorStore = useEditorStore();
+export async function executeTool(
+  name: string,
+  input: Record<string, unknown>,
+  context?: ToolUiContext,
+): Promise<string> {
+  if (context?.isCancelled?.()) return "失败: 任务已停止。";
+  const baseEditor = useEditorStore();
+  const editorStore = context
+    ? new Proxy(baseEditor, {
+        get(target, key, receiver) {
+          if (key === "activeTab") return target.tabs.find((t) => t.id === context.tabId) ?? null;
+          if (key === "activeTabId") return context.tabId;
+          return Reflect.get(target, key, receiver);
+        },
+        set(target, key, value, receiver) {
+          if (key === "activeTabId") context.tabId = value;
+          return Reflect.set(target, key, value, receiver);
+        },
+      })
+    : baseEditor;
   const connStore = useConnectionStore();
   const dbStore = useDatabaseStore();
   const scriptStore = useScriptStore();
   const str = (v: unknown) => (v === undefined || v === null ? "" : String(v));
+  if (
+    context?.signature &&
+    ["propose_editor_edit", "write_query", "set_active_context"].includes(name)
+  ) {
+    const tab = editorStore.activeTab;
+    if (!tab || editorSignature(tab) !== context.signature) {
+      return "失败: REVISION_CONFLICT，目标标签页已改变；先 get_editor_content 获取新内容再提议修改。";
+    }
+  }
 
   switch (name) {
     // ---- 连接 ----
@@ -445,7 +498,23 @@ export async function executeTool(name: string, input: Record<string, unknown>):
       const content = str(input.content);
       const tab = editorStore.activeTab;
       if (!tab) return "失败: 当前没有打开的编辑器标签页 (先 open_query_tab)。";
+      const syntaxError = lintQuerySyntax(content);
+      if (syntaxError) return `失败: ${syntaxError}`;
+      if (editorStore.pendingEdits[tab.id] !== undefined)
+        return "失败: 标签页已有待确认的修改，请等待用户处理。";
       editorStore.proposeEdit(tab.id, content);
+      const expected = editorSignature(tab);
+      const unwatch = watch(
+        () => [editorSignature(tab), editorStore.pendingEdits[tab.id]],
+        ([signature, pending]) => {
+          if (signature !== expected || pending !== content) {
+            if (pending === content && signature !== expected) editorStore.rejectEdit(tab.id);
+            unwatch();
+          }
+        },
+        { flush: "sync" },
+      );
+      editorStore.activeTabId = tab.id;
       const expl = input.explanation ? ` (${str(input.explanation)})` : "";
       return `已在编辑器里提议修改${expl}, 正在等待用户确认 (Accept / Reject)。`;
     }
@@ -464,14 +533,22 @@ export async function executeTool(name: string, input: Record<string, unknown>):
 
     case "open_query_tab": {
       const conn = input.connection ? resolveConn(str(input.connection)) : undefined;
-      const connId =
-        conn?.id || editorStore.activeTab?.connectionId || connStore.connections[0]?.id || "";
+      if (input.connection && !conn) return "失败: 指定的连接不存在，请查找明确连接 ID。";
+      const connId = conn?.id || editorStore.activeTab?.connectionId || context?.connectionId || "";
+      if (!connId) return "失败: 需要明确指定连接。";
+      if (!connStore.isActive(connId)) await connStore.fetchConnections();
+      if (context?.isCancelled?.()) return "失败: 任务已停止。";
+      if (!connStore.isActive(connId)) return "失败: 连接未打开，请先 open_connection。";
+      const content = input.content === undefined ? "" : str(input.content);
+      const syntaxError = lintQuerySyntax(content);
+      if (syntaxError) return `失败: ${syntaxError}`;
       const tabId = editorStore.createTab(
         connId,
-        str(input.database),
-        str(input.collection) || undefined,
+        str(input.database) || context?.database || "",
+        str(input.collection) || context?.collection || undefined,
       );
-      if (input.content !== undefined) editorStore.setContent(tabId, str(input.content));
+      editorStore.setContent(tabId, content);
+      if (context) context.tabId = tabId;
       return `已打开新查询标签页并切到它 (id=${tabId})。`;
     }
 
@@ -534,6 +611,7 @@ export async function executeTool(name: string, input: Record<string, unknown>):
       } else {
         editorStore.setContent(tab.id, query);
       }
+      if (context) context.tabId = targetTab.id;
 
       // Auto-schema: 已绑定 collection 时, 顺手把字段摘要附回给模型 —— 供下一轮
       // 用户反馈"改一下"时基于真实字段修正, 不用再习惯性 get_schema.

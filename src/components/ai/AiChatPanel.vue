@@ -1,6 +1,17 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, watch, onMounted } from "vue";
-import { NInput, NButton, NIcon, NSpin, NDrawer, NDrawerContent, NEmpty, NModal, NCard, useDialog } from "naive-ui";
+import {
+  NInput,
+  NButton,
+  NIcon,
+  NSpin,
+  NDrawer,
+  NDrawerContent,
+  NEmpty,
+  NModal,
+  NCard,
+  useDialog,
+} from "naive-ui";
 import {
   Send as SendIcon,
   Settings as SettingsIcon,
@@ -87,7 +98,7 @@ const messages = computed(() => aiStore.activeConversation?.messages ?? []);
 
 // 消息增长时滚到底
 watch(
-  () => messages.value.length,
+  () => [messages.value.length, aiStore.streamingText],
   async () => {
     await nextTick();
     scrollToBottom();
@@ -101,6 +112,10 @@ const TOOL_LABELS: Record<string, string> = {
   list_databases: "列出数据库",
   list_collections: "列出集合",
   get_schema: "分析集合结构",
+  describe_collection: "读取集合结构和规则",
+  find_documents: "查询文档",
+  aggregate: "执行只读聚合",
+  explain: "分析查询计划",
   get_editor_content: "读取编辑器",
   get_editor_selection: "读取选中代码",
   propose_editor_edit: "提议修改编辑器",
@@ -125,6 +140,8 @@ function fmtDuration(ms?: number): string {
 }
 function toolSummary(tc: AgentToolCall): string {
   const i = tc.input;
+  if (["describe_collection", "find_documents", "aggregate", "explain"].includes(tc.name))
+    return [i.database, i.collection].filter(Boolean).join(".");
   if (tc.name === "write_query") return String(i.query ?? "");
   if (tc.name === "propose_editor_edit") return String(i.explanation ?? "提议新内容");
   if (tc.name === "get_schema") return String(i.collection ?? "(当前集合)");
@@ -216,6 +233,16 @@ function handleKeydown(e: KeyboardEvent) {
 function clearChat() {
   aiStore.clearConversation();
 }
+const phaseLabel = computed(() => {
+  if (aiStore.cancelling) return "正在停止请求与工具…";
+  const labels: Record<string, string> = {
+    context: "加载目标上下文",
+    model: "模型正在生成",
+    tool: "执行工具",
+    waiting_user: "等待你的回答",
+  };
+  return labels[aiStore.agentPhase] || aiStore.agentPhase;
+});
 </script>
 
 <template>
@@ -224,14 +251,32 @@ function clearChat() {
       <div class="chat-header-row">
         <span class="chat-title">AI 助手</span>
         <div class="chat-header-actions">
-          <n-button size="tiny" quaternary title="新会话" @click="newChat">
-            <template #icon><n-icon :size="14"><NewChatIcon /></n-icon></template>
+          <n-button
+            size="tiny"
+            quaternary
+            title="新会话"
+            :disabled="aiStore.loading"
+            @click="newChat"
+          >
+            <template #icon
+              ><n-icon :size="14"><NewChatIcon /></n-icon
+            ></template>
           </n-button>
-          <n-button size="tiny" quaternary title="历史会话" @click="showHistory = true">
-            <template #icon><n-icon :size="14"><HistoryIcon /></n-icon></template>
+          <n-button
+            size="tiny"
+            quaternary
+            title="历史会话"
+            :disabled="aiStore.loading"
+            @click="showHistory = true"
+          >
+            <template #icon
+              ><n-icon :size="14"><HistoryIcon /></n-icon
+            ></template>
           </n-button>
           <n-button size="tiny" quaternary title="清空当前会话" @click="clearChat">
-            <template #icon><n-icon :size="14"><ClearIcon /></n-icon></template>
+            <template #icon
+              ><n-icon :size="14"><ClearIcon /></n-icon
+            ></template>
           </n-button>
           <n-button
             size="tiny"
@@ -240,15 +285,21 @@ function clearChat() {
             :disabled="!lastReq"
             @click="showLastRequest = true"
           >
-            <template #icon><n-icon :size="14"><DebugIcon /></n-icon></template>
+            <template #icon
+              ><n-icon :size="14"><DebugIcon /></n-icon
+            ></template>
           </n-button>
           <n-button size="tiny" quaternary title="设置" @click="showSettings = true">
-            <template #icon><n-icon :size="14"><SettingsIcon /></n-icon></template>
+            <template #icon
+              ><n-icon :size="14"><SettingsIcon /></n-icon
+            ></template>
           </n-button>
         </div>
       </div>
       <div
-        v-if="aiStore.activeConversation || effectiveRules.rules.length || effectiveRules.factCount > 0"
+        v-if="
+          aiStore.activeConversation || effectiveRules.rules.length || effectiveRules.factCount > 0
+        "
         class="chat-header-sub"
       >
         <span
@@ -263,8 +314,8 @@ function clearChat() {
           class="rules-badge"
           :title="`每轮对话都会带上: ${effectiveRules.rules.map((r) => `规范[${r}]`).join(', ')}${effectiveRules.factCount ? (effectiveRules.rules.length ? ' · ' : '') + effectiveRules.factCount + ' 条 fact' : ''}`"
         >
-          📎 {{ effectiveRules.rules.length ? "规范·" + effectiveRules.rules.join("/") : "" }}{{
-            effectiveRules.rules.length && effectiveRules.factCount ? " · " : ""
+          📎 {{ effectiveRules.rules.length ? "规范·" + effectiveRules.rules.join("/") : ""
+          }}{{ effectiveRules.rules.length && effectiveRules.factCount ? " · " : ""
           }}{{ effectiveRules.factCount ? effectiveRules.factCount + " facts" : "" }}
         </span>
       </div>
@@ -295,7 +346,9 @@ function clearChat() {
                 title="删除会话"
                 @click="confirmDelete(c.id, c.title, $event)"
               >
-                <template #icon><n-icon :size="12"><ClearIcon /></n-icon></template>
+                <template #icon
+                  ><n-icon :size="12"><ClearIcon /></n-icon
+                ></template>
               </n-button>
             </div>
           </div>
@@ -309,6 +362,21 @@ function clearChat() {
     </div>
 
     <div ref="scrollRef" class="chat-messages">
+      <div v-if="aiStore.loading" class="agent-progress" role="status">
+        第 {{ aiStore.agentStep }} / 16 步 · {{ phaseLabel }}
+        <span v-if="aiStore.activeTool"> · {{ toolLabel(aiStore.activeTool) }}</span>
+      </div>
+      <div v-if="aiStore.contextSummary" class="agent-context">
+        任务目标：{{ aiStore.contextSummary.target.database || "未选库" }}.{{
+          aiStore.contextSummary.target.collection || "未选集合"
+        }}
+        · {{ aiStore.contextSummary.schemaLoaded ? "已加载采样结构" : "结构未加载" }}
+        <span :title="aiStore.contextSummary.taskSummary">
+          · 上下文估算 {{ aiStore.contextSummary.estimatedInputTokens }}/{{ aiStore.contextSummary.inputBudget }}
+          <template v-if="aiStore.contextSummary.omittedBatches"> · 已摘要 {{ aiStore.contextSummary.omittedBatches }} 组历史</template>
+          <template v-if="aiStore.contextSummary.isolatedMessages"> · 已隔离 {{ aiStore.contextSummary.isolatedMessages }} 条其他目标或旧记录</template>
+        </span>
+      </div>
       <div v-if="messages.length === 0" class="chat-empty">
         我能读/改编辑器、执行查询、分析集合结构。<br />
         试试: "帮我写一个查询 users 集合里最近注册的 10 个用户"
@@ -324,10 +392,13 @@ function clearChat() {
         <div v-else-if="msg.role === 'assistant'" class="message assistant">
           <div v-if="msg.content" class="bubble assistant-bubble">{{ msg.content }}</div>
           <div v-if="msg.toolCalls && msg.toolCalls.length" class="tool-calls">
-            <div v-for="tc in msg.toolCalls" :key="tc.id" class="tool-chip">
-              <span class="tool-name">🔧 {{ toolLabel(tc.name) }}</span>
-              <span v-if="toolSummary(tc)" class="tool-summary">{{ toolSummary(tc) }}</span>
-            </div>
+            <details v-for="tc in msg.toolCalls" :key="tc.id" class="tool-chip">
+              <summary>
+                <span class="tool-name">🔧 {{ toolLabel(tc.name) }}</span>
+                <span v-if="toolSummary(tc)" class="tool-summary">{{ toolSummary(tc) }}</span>
+              </summary>
+              <pre>{{ JSON.stringify(tc.input, null, 2) }}</pre>
+            </details>
           </div>
           <div v-if="msg.durationMs !== undefined" class="step-time">
             ⏱ 模型耗时 {{ fmtDuration(msg.durationMs) }}
@@ -335,9 +406,14 @@ function clearChat() {
         </div>
 
         <!-- 工具结果 (可折叠) -->
-        <details v-else-if="msg.role === 'tool'" class="message tool-result">
+        <details
+          v-else-if="msg.role === 'tool'"
+          class="message tool-result"
+          :class="{ failed: msg.isError }"
+        >
           <summary>
-            ✓ 工具结果
+            {{ msg.isError ? "✕ 工具失败" : "✓ 工具完成"
+            }}{{ msg.toolName ? " · " + toolLabel(msg.toolName) : "" }}
             <span v-if="msg.durationMs !== undefined" class="step-time-inline">
               · {{ fmtDuration(msg.durationMs) }}
             </span>
@@ -345,6 +421,9 @@ function clearChat() {
           <pre>{{ msg.content }}</pre>
         </details>
       </template>
+      <div v-if="aiStore.loading && aiStore.streamingText" class="message assistant">
+        <div class="bubble assistant-bubble">{{ aiStore.streamingText }}</div>
+      </div>
 
       <!-- ask_user: agent 反问, 等用户选择 -->
       <div v-if="aiStore.pendingQuestion" class="ask-card">
@@ -398,9 +477,15 @@ function clearChat() {
         <div class="rule-hint">保存后会立即拼进下一轮 system prompt, 无需重启。</div>
       </div>
 
-      <div v-if="aiStore.loading && !aiStore.pendingQuestion" class="message assistant">
+      <div
+        v-if="aiStore.loading && !aiStore.pendingQuestion && !aiStore.streamingText"
+        class="message assistant"
+      >
         <n-spin size="small" />
       </div>
+    </div>
+    <div v-if="aiStore.usage.inputTokens || aiStore.usage.outputTokens" class="agent-context">
+      本次输入 {{ aiStore.usage.inputTokens }} · 输出 {{ aiStore.usage.outputTokens }} tokens
     </div>
 
     <div class="chat-input">
@@ -417,21 +502,26 @@ function clearChat() {
         @keydown="handleKeydown"
       />
       <n-button
-        v-if="aiStore.loading && !aiStore.pendingQuestion"
+        v-if="aiStore.loading"
         type="error"
         title="停止 AI"
         @click="aiStore.stopAgent()"
+        :disabled="aiStore.cancelling"
       >
-        <template #icon><n-icon><StopIcon /></n-icon></template>
-        停止
+        <template #icon
+          ><n-icon><StopIcon /></n-icon
+        ></template>
+        {{ aiStore.cancelling ? "停止中" : "停止" }}
       </n-button>
       <n-button
-        v-else
+        v-if="!aiStore.loading || aiStore.pendingQuestion"
         type="primary"
         :disabled="!inputText.trim()"
         @click="send"
       >
-        <template #icon><n-icon><SendIcon /></n-icon></template>
+        <template #icon
+          ><n-icon><SendIcon /></n-icon
+        ></template>
       </n-button>
     </div>
 
@@ -448,25 +538,51 @@ function clearChat() {
         <div v-if="!lastReq" style="color: #999">还没发过请求</div>
         <div v-else>
           <div style="color: #666; font-size: 12px; margin-bottom: 12px">
-            时间: {{ new Date(lastReq.ts).toLocaleString() }} ·
-            system blocks: {{ lastReq.systemMsgs.length }} · history: {{ lastReq.convMsgs.length }}
+            时间: {{ new Date(lastReq.ts).toLocaleString() }} · system blocks:
+            {{ lastReq.systemMsgs.length }} · history: {{ lastReq.convMsgs.length }}
           </div>
           <div style="margin-bottom: 12px">
-            <div style="font-weight: 600; margin-bottom: 4px">System Prompt 分层 (发给 AI 的原样):</div>
+            <div style="font-weight: 600; margin-bottom: 4px">
+              System Prompt 分层 (发给 AI 的原样):
+            </div>
             <div
               v-for="(m, i) in lastReq.systemMsgs"
               :key="i"
               style="margin-bottom: 8px; border: 1px solid #eee; border-radius: 6px; padding: 8px"
             >
               <div style="font-size: 12px; color: #888; margin-bottom: 4px">
-                #{{ i }} · {{ m.cacheable ? "cached" : "uncached" }} · {{ (m.content || "").length }} 字符
+                #{{ i }} · {{ m.cacheable ? "cached" : "uncached" }} ·
+                {{ (m.content || "").length }} 字符
               </div>
-              <pre style="white-space: pre-wrap; word-break: break-word; font-size: 12px; margin: 0; max-height: 240px; overflow: auto">{{ m.content }}</pre>
+              <pre
+                style="
+                  white-space: pre-wrap;
+                  word-break: break-word;
+                  font-size: 12px;
+                  margin: 0;
+                  max-height: 240px;
+                  overflow: auto;
+                "
+                >{{ m.content }}</pre
+              >
             </div>
           </div>
           <details>
-            <summary style="cursor: pointer; color: #666">对话历史 ({{ lastReq.convMsgs.length }} 条)</summary>
-            <pre style="white-space: pre-wrap; word-break: break-word; font-size: 11px; max-height: 300px; overflow: auto; background: #fafafa; padding: 8px">{{ JSON.stringify(lastReq.convMsgs, null, 2) }}</pre>
+            <summary style="cursor: pointer; color: #666">
+              对话历史 ({{ lastReq.convMsgs.length }} 条)
+            </summary>
+            <pre
+              style="
+                white-space: pre-wrap;
+                word-break: break-word;
+                font-size: 11px;
+                max-height: 300px;
+                overflow: auto;
+                background: #fafafa;
+                padding: 8px;
+              "
+              >{{ JSON.stringify(lastReq.convMsgs, null, 2) }}</pre
+            >
           </details>
         </div>
       </n-card>
@@ -475,7 +591,11 @@ function clearChat() {
 </template>
 
 <style scoped>
-.ai-chat-panel { height: 100%; display: flex; flex-direction: column; }
+.ai-chat-panel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
 .chat-header {
   padding: 6px 10px;
   border-bottom: 1px solid var(--n-border-color);
@@ -483,7 +603,11 @@ function clearChat() {
   flex-direction: column;
   gap: 4px;
 }
-.chat-header-row { display: flex; justify-content: space-between; align-items: center; }
+.chat-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
 .chat-header-sub {
   display: flex;
   align-items: center;
@@ -491,7 +615,12 @@ function clearChat() {
   min-width: 0;
   overflow: hidden;
 }
-.chat-header-actions { display: flex; gap: 2px; align-items: center; flex-shrink: 0; }
+.chat-header-actions {
+  display: flex;
+  gap: 2px;
+  align-items: center;
+  flex-shrink: 0;
+}
 .rules-badge {
   font-size: 11px;
   color: #2b6cb0;
@@ -506,17 +635,58 @@ function clearChat() {
   cursor: default;
   flex-shrink: 0;
 }
-.chat-title { font-weight: 600; font-size: 14px; }
-.chat-unconfigured { padding: 24px; text-align: center; color: #999; }
-.chat-messages { flex: 1; overflow-y: auto; padding: 12px; }
-.chat-empty { color: #bbb; text-align: center; padding: 24px; font-size: 13px; line-height: 1.7; }
-.message { margin-bottom: 12px; }
-.bubble { padding: 8px 12px; max-width: 90%; font-size: 13px; }
-.message.user { display: flex; }
-.user-bubble { background: #e3f2fd; color: #1a1a1a; border-radius: 12px 12px 4px 12px; margin-left: auto; white-space: pre-wrap; }
-.assistant-bubble { background: #f5f5f5; color: #1a1a1a; border-radius: 12px 12px 12px 4px; white-space: pre-wrap; }
+.chat-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+.chat-unconfigured {
+  padding: 24px;
+  text-align: center;
+  color: #999;
+}
+.chat-messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+}
+.chat-empty {
+  color: #bbb;
+  text-align: center;
+  padding: 24px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.message {
+  margin-bottom: 12px;
+}
+.bubble {
+  padding: 8px 12px;
+  max-width: 90%;
+  font-size: 13px;
+}
+.message.user {
+  display: flex;
+}
+.user-bubble {
+  background: #e3f2fd;
+  color: #1a1a1a;
+  border-radius: 12px 12px 4px 12px;
+  margin-left: auto;
+  white-space: pre-wrap;
+}
+.assistant-bubble {
+  background: #f5f5f5;
+  color: #1a1a1a;
+  border-radius: 12px 12px 12px 4px;
+  white-space: pre-wrap;
+}
 /* 工具调用 chip */
-.tool-calls { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.tool-calls {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
 .tool-chip {
   display: flex;
   flex-direction: column;
@@ -527,7 +697,10 @@ function clearChat() {
   padding: 5px 8px;
   font-size: 12px;
 }
-.tool-name { color: #2b6cb0; font-weight: 500; }
+.tool-name {
+  color: #2b6cb0;
+  font-weight: 500;
+}
 .step-time {
   margin-top: 4px;
   font-size: 11px;
@@ -574,7 +747,9 @@ function clearChat() {
   background: #fff;
   color: #1a1a1a;
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
+  transition:
+    background 0.15s,
+    border-color 0.15s;
 }
 .ask-option:hover {
   background: #fff7ed;
@@ -614,14 +789,18 @@ function clearChat() {
   font-size: 12px;
   color: #334155;
 }
-.rule-scope-label { font-weight: 500; }
+.rule-scope-label {
+  font-weight: 500;
+}
 .rule-radio {
   display: flex;
   align-items: center;
   gap: 4px;
   cursor: pointer;
 }
-.rule-radio input { cursor: pointer; }
+.rule-radio input {
+  cursor: pointer;
+}
 .rule-radio input:disabled + span,
 .rule-radio input:disabled {
   cursor: not-allowed;
@@ -644,7 +823,30 @@ function clearChat() {
   padding: 4px 8px;
   font-size: 12px;
 }
-.tool-result summary { cursor: pointer; color: #888; user-select: none; }
+.tool-result summary {
+  cursor: pointer;
+  color: #888;
+  user-select: none;
+}
+.tool-result.failed {
+  border-color: #f4b4b4;
+  background: #fff6f6;
+}
+.tool-result.failed summary {
+  color: #b42318;
+}
+.agent-progress {
+  padding: 8px 12px;
+  font-size: 12px;
+  color: #2563eb;
+  background: #eff6ff;
+}
+.agent-context {
+  padding: 5px 12px;
+  font-size: 11px;
+  color: #64748b;
+  overflow-wrap: anywhere;
+}
 .tool-result pre {
   margin: 6px 0 2px;
   white-space: pre-wrap;
@@ -654,7 +856,13 @@ function clearChat() {
   max-height: 200px;
   overflow: auto;
 }
-.chat-input { padding: 8px 12px; border-top: 1px solid var(--n-border-color); display: flex; gap: 8px; align-items: flex-end; }
+.chat-input {
+  padding: 8px 12px;
+  border-top: 1px solid var(--n-border-color);
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+}
 .chat-subtitle {
   color: #999;
   font-size: 12px;
@@ -664,15 +872,23 @@ function clearChat() {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.history-empty { padding: 40px 0; }
-.history-list { display: flex; flex-direction: column; gap: 4px; }
+.history-empty {
+  padding: 40px 0;
+}
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
 .history-item {
   padding: 8px 10px;
   border-radius: 6px;
   cursor: pointer;
   transition: background 0.15s;
 }
-.history-item:hover { background: #f5f5f5; }
+.history-item:hover {
+  background: #f5f5f5;
+}
 .history-item.active {
   background: #e3f2fd;
   border-left: 3px solid #3875d7;

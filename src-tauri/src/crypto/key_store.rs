@@ -45,6 +45,16 @@ pub fn key() -> &'static str {
         .as_str()
 }
 
+#[cfg(test)]
+pub(crate) fn initialize_test() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target").join(format!("test-key-{}", std::process::id()));
+        initialize(&directory).unwrap();
+    });
+}
+
 #[cfg(unix)]
 fn set_file_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;

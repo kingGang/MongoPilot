@@ -46,6 +46,8 @@ export interface ResultTab {
   /** 产生该结果的查询文本 (用于翻页重放) */
   queryText: string;
   result: QueryResult | null;
+  /** 脚本已执行得到的完整结果; 翻页时本地切片, 不重新执行脚本。 */
+  localDocuments?: Record<string, unknown>[];
   /** Explain 原始 executionStats JSON (kind === "explain" 时用) */
   explainResult: Record<string, unknown> | null;
   error: string | null;

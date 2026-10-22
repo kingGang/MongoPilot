@@ -6,6 +6,8 @@ pub mod database;
 pub mod document;
 pub mod export;
 pub mod logging;
+pub mod mcp;
+pub mod preflight;
 pub mod query;
 pub mod script;
 pub mod server;

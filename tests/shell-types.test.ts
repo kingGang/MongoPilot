@@ -13,7 +13,7 @@ db.c.insertOne({ t: new ISODate("2024-01-01T00:00:00Z"), _id: new ObjectId("507f
     expect(r.error).toBeNull();
     expect(r.ops).toHaveLength(1);
     const arg = r.ops[0].args[0] as Record<string, unknown>;
-    expect(arg.t).toEqual({ $date: "2024-01-01T00:00:00Z" });
+    expect(arg.t).toEqual({ $date: "2024-01-01T00:00:00.000Z" });
     expect(arg._id).toEqual({ $oid: "507f1f77bcf86cd799439011" });
     expect(Number(arg.n)).toBe(7);
   });

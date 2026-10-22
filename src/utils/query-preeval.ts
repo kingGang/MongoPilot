@@ -21,8 +21,23 @@ const TYPE_STUBS = `
 // 箭头函数不能当构造器, 会报 "is not a constructor"。
 // 返回对象的构造器带不带 new 结果都一样; 返回数字的用 new.target 包一层 Number 对象
 // (JSON.stringify 出来仍是裸数字)。
-function ObjectId(x) { return { $oid: x === undefined || x === null ? '0'.repeat(24) : String(x) }; }
-function ISODate(x) { return { $date: x === undefined || x === null ? new Date().toISOString() : String(x) }; }
+function ObjectId(x) {
+  let hex;
+  if (x === undefined || x === null) {
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    hex = Math.floor(Date.now() / 1000).toString(16).padStart(8, '0') + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  } else { hex = x && x.$oid ? x.$oid : String(x); }
+  if (!/^[a-fA-F0-9]{24}$/.test(hex)) throw new Error('ObjectId 需要 24 位十六进制字符串');
+  hex = hex.toLowerCase();
+  const value = { $oid: hex };
+  Object.defineProperties(value, {
+    str: { value: hex }, toString: { value: () => hex },
+    valueOf: { value: () => hex }, toHexString: { value: () => hex },
+  });
+  return value;
+}
+function ISODate(x) { return { $date: (x === undefined ? new Date() : new Date(x)).toISOString() }; }
 function NumberLong(x) { return { $numberLong: String(x === undefined || x === null ? 0 : x) }; }
 function NumberInt(x) { const n = Number(x === undefined || x === null ? 0 : x); return new.target ? Object(n) : n; }
 function NumberDecimal(x) { return { $numberDecimal: String(x === undefined || x === null ? 0 : x) }; }
@@ -80,7 +95,11 @@ const Buffer = {
 function stringifyKeepDates(value: unknown): string {
   return JSON.stringify(value, function (this: Record<string, unknown>, key: string, val: unknown) {
     const raw = this[key];
-    return raw instanceof Date ? { $date: raw.toISOString() } : val;
+    if (raw instanceof Date) return { $date: raw.toISOString() };
+    if (raw instanceof RegExp)
+      return { $regularExpression: { pattern: raw.source, options: raw.flags } };
+    if (typeof raw === "bigint") return { $numberLong: String(raw) };
+    return val;
   });
 }
 
@@ -102,6 +121,25 @@ export function hasHelperDefinitions(content: string): boolean {
 
 /** 提取内容里所有 load("...") / load('...') 调用的文件路径 (排除 foo.load() 这种方法调用) */
 export function extractLoadPaths(content: string): string[] {
+  try {
+    const paths: string[] = [];
+    const walk = (node: AstNode) => {
+      if (
+        node.type === "CallExpression" &&
+        isAstNode(node.callee) &&
+        node.callee.type === "Identifier" &&
+        node.callee.name === "load"
+      ) {
+        const arg = (node.arguments as AstNode[])[0];
+        if (arg?.type === "Literal" && typeof arg.value === "string") paths.push(arg.value);
+      }
+      for (const child of astChildren(node)) walk(child);
+    };
+    walk(parseScript(prepareShellScript(content)));
+    return paths;
+  } catch {
+    // 用户仍在输入语法不完整的代码时保留原有的检测。
+  }
   const paths: string[] = [];
   const re = /(?<![.\w$])load\s*\(\s*(['"])([^'"]+?)\1\s*\)/g;
   let m: RegExpExecArray | null;
@@ -196,6 +234,14 @@ function stripDbStatements(content: string): string {
  * 用途: 用户选中了 "helper 函数 + 一条查询" 整段来执行时, 抽出真正要跑的查询语句。
  */
 export function extractDbStatements(content: string): string[] {
+  try {
+    const ast = parseScript(content);
+    return (ast.body as AstNode[])
+      .filter((node) => node.type === "ExpressionStatement" && dbRoot(node.expression as AstNode))
+      .map((node) => content.slice(node.start, node.end));
+  } catch {
+    // 保留对 use/show 等 shell 元命令的兼容。
+  }
   const lines = content.split("\n");
   const statements: string[] = [];
   let current: string[] = [];
@@ -265,6 +311,22 @@ interface Captured {
  *   - 注释 (整体保留行号意义不大, 直接清掉)
  */
 export function extractPureHelpers(content: string): string {
+  try {
+    const ast = parseScript(stripUseStatements(content));
+    return (ast.body as AstNode[])
+      .flatMap((node) => {
+        if (node.type === "FunctionDeclaration") return [content.slice(node.start, node.end)];
+        if (node.type !== "VariableDeclaration") return [];
+        return (node.declarations as AstNode[]).flatMap((decl) => {
+          const init = decl.init;
+          if (isAstNode(init) && !FUNC_TYPES.has(init.type) && containsDb(init)) return [];
+          return [`${String(node.kind)} ${content.slice(decl.start, decl.end)};`];
+        });
+      })
+      .join("\n");
+  } catch {
+    // 不完整的编辑器内容继续使用原有的行扫描逻辑。
+  }
   const lines = content.split("\n");
   const out: string[] = [];
   let i = 0;
@@ -420,17 +482,18 @@ const __mkColl__ = (render) => new Proxy({}, {
     };
   },
 });
-const db = new Proxy({}, {
+const __mkDb__ = (render) => new Proxy({}, {
   get(_, prop) {
     if (prop === 'getCollection') {
-      return (name) => __mkColl__('db.getCollection(' + JSON.stringify(String(name)) + ')');
+      return (name) => __mkColl__(render + '.getCollection(' + JSON.stringify(String(name)) + ')');
     }
     if (prop === 'getSiblingDB') {
-      return () => db;
+      return (name) => __mkDb__('db.getSiblingDB(' + JSON.stringify(String(name)) + ')');
     }
-    return __mkColl__('db.' + String(prop));
+    return __mkColl__(render + '.' + String(prop));
   },
 });
+const db = __mkDb__('db');
 /* helperCode 放进 IIFE: 顶层 return 只退出 IIFE; 抛错也被吞掉.
    vars 已经在上面 hoisted 里用 let 提到外层了, IIFE 里只是赋值, 退出后 target 还能读到. */
 (() => {
@@ -472,11 +535,9 @@ ${statement}
 // 脚本模式: 整段命令式脚本 (load + var + for + 函数调用 + 读后写)
 // 在 webview 里完整跑一遍:
 //   - db **读**操作 (顶层的) 真去后端拿数据 —— read-then-write 脚本能拿到真实 _id 等;
-//   - db **写**操作收集进 ops (不立即执行), 跑完后由调用方批量发后端;
+//   - db **写**操作由 runWrite 按脚本顺序执行; 未传回调时仅收集进 ops;
 //   - print()/printjson() 输出被捕获。
-// 关键难点: db 调用可能在普通 function 里 (如生成脚本), 那里不能加 await ——
-// awaitifyDbCalls 只给**不在 function 体内**的 db 调用加 await; function 里的写操作
-// 靠 async 代理方法被调用时同步 push 进 ops, 不需要 await。
+// awaitifyDbCalls 同时改写含 db 调用的函数及其调用点, 保证嵌套读写也逐条 await。
 // ============================================================================
 
 /** 脚本模式收集到的一个 db 写操作 */
@@ -487,14 +548,16 @@ export interface ScriptOp {
   args: unknown[];
 }
 
-/** 脚本里 db 读操作的执行器: 把重建好的 `db.coll.method(JSON...)` 语句发后端跑 */
+/** 脚本里 db 操作的执行器: 把重建好的 `db.coll.method(JSON...)` 语句发后端跑 */
 export type ScriptReadRunner = (
   statement: string,
 ) => Promise<{ documents: Record<string, unknown>[]; count: number }>;
 
+export type ScriptWriteRunner = ScriptReadRunner;
+
 /** collectScriptOps 的结果 */
 export interface ScriptRunResult {
-  /** 收集到的写操作 (待调用方执行) */
+  /** 收集到的写操作; 传入 runWrite 时已经执行, 不可重复提交 */
   ops: ScriptOp[];
   /** print() / printjson() 的输出 */
   output: string[];
@@ -504,7 +567,7 @@ export interface ScriptRunResult {
   value?: unknown;
 }
 
-/** 会改库的方法 —— 脚本模式里这些被收集, 其它读方法返回安全默认值 */
+/** 会改库的方法 —— 脚本模式交给写执行器, 未传执行器时仅收集 */
 const WRITE_METHODS = new Set([
   "insertOne",
   "insertMany",
@@ -528,8 +591,36 @@ const WRITE_METHODS = new Set([
 function stripUseStatements(content: string): string {
   return content
     .split("\n")
-    .map((line) => (/^\s*use\s+\S/.test(line) ? "" : line))
+    .map((line) => (/^\s*use\s+\S/.test(line) ? " ".repeat(line.length) : line))
     .join("\n");
+}
+
+/** use 是 shell 元命令, 转成真正的数据库上下文切换, 保留字符串和注释原文。 */
+function prepareShellScript(content: string): string {
+  const protectedRanges: { start: number; end: number }[] = [];
+  try {
+    const tokenizer = Parser.tokenizer(content, {
+      ecmaVersion: "latest",
+      onComment: (_block, _text, start, end) => protectedRanges.push({ start, end }),
+    });
+    for (
+      let token = tokenizer.getToken();
+      token.type.label !== "eof";
+      token = tokenizer.getToken()
+    ) {
+      if (["string", "template", "regexp"].includes(token.type.label)) protectedRanges.push(token);
+    }
+  } catch {
+    return content;
+  }
+  return content.replace(
+    /^[ \t]*use[ \t]+([^\s;]+)[ \t]*;?[ \t]*(?:\/\/[^\n]*)?$/gm,
+    (line, raw: string, offset: number) => {
+      if (protectedRanges.some((range) => range.start <= offset && offset < range.end)) return line;
+      const name = raw.replace(/^['"]|['"]$/g, "");
+      return `db = db.getSiblingDB(${JSON.stringify(name)});`;
+    },
+  );
 }
 
 /** 字符串/注释感知地收集所有**具名** function 声明/表达式的名字 (`function NAME`). */
@@ -662,13 +753,147 @@ function astChildren(node: AstNode): AstNode[] {
   return out;
 }
 
+function parseScript(code: string): AstNode {
+  return Parser.parse(code, {
+    ecmaVersion: "latest",
+    allowAwaitOutsideFunction: true,
+    allowReturnOutsideFunction: true,
+  }) as unknown as AstNode;
+}
+
+function dbRoot(node: AstNode): boolean {
+  if (node.type === "Identifier") return node.name === "db";
+  if (node.type === "CallExpression") return dbRoot(node.callee as AstNode);
+  if (node.type === "MemberExpression") return dbRoot(node.object as AstNode);
+  return false;
+}
+
+function containsDb(node: AstNode): boolean {
+  return (node.type === "Identifier" && node.name === "db") || astChildren(node).some(containsDb);
+}
+
+/** Rust 接口只接受 BSON 字面量; JS 计算、模板字符串、正则等必须先在脚本引擎求值。 */
+function isShellLiteral(node: AstNode): boolean {
+  if (node.type === "Literal") return !node.regex && !node.bigint;
+  if (node.type === "ObjectExpression")
+    return (node.properties as AstNode[]).every(
+      (prop) =>
+        prop.type === "Property" &&
+        !prop.computed &&
+        !prop.method &&
+        isShellLiteral(prop.value as AstNode),
+    );
+  if (node.type === "ArrayExpression")
+    return (node.elements as (AstNode | null)[]).every(
+      (item) => item !== null && isShellLiteral(item),
+    );
+  if (node.type === "UnaryExpression")
+    return node.operator === "-" && isShellLiteral(node.argument as AstNode);
+  if (node.type === "CallExpression" || node.type === "NewExpression") {
+    const callee = node.callee as AstNode;
+    const args = node.arguments as AstNode[];
+    if (
+      callee.type !== "Identifier" ||
+      ![
+        "ObjectId",
+        "ISODate",
+        "Date",
+        "NumberLong",
+        "NumberInt",
+        "NumberDecimal",
+        "Double",
+        "UUID",
+      ].includes(String(callee.name))
+    )
+      return false;
+    if ((callee.name === "ObjectId" || callee.name === "UUID") && args.length === 0) return false;
+    return args.every(isShellLiteral);
+  }
+  return false;
+}
+
+function compactShellStatement(statement: string): string {
+  const tokenizer = Parser.tokenizer(statement, { ecmaVersion: "latest" });
+  let result = "";
+  let previousWord = false;
+  for (let token = tokenizer.getToken(); token.type.label !== "eof"; token = tokenizer.getToken()) {
+    const raw = statement.slice(token.start, token.end);
+    const word = /^[\w$]/.test(raw);
+    result += (previousWord && word ? " " : "") + raw;
+    previousWord = /[\w$]$/.test(raw);
+  }
+  return result;
+}
+
+/** 只有独立的数据库调用才拆分; 任何 JS 声明、输出、控制流都完整执行。 */
+export function directDbStatements(content: string): string[] | null {
+  if (/^\s*show\s+\w+\s*;?\s*$/.test(content)) return [content.trim().replace(/;$/, "")];
+  try {
+    const ast = parseScript(content);
+    const statements: string[] = [];
+    const modifiers = new Set(["sort", "limit", "skip", "projection"]);
+    for (const node of ast.body as AstNode[]) {
+      if (node.type === "EmptyStatement") continue;
+      const expr = node.expression as AstNode | undefined;
+      if (
+        node.type !== "ExpressionStatement" ||
+        !expr ||
+        expr.type !== "CallExpression" ||
+        !dbRoot(expr)
+      )
+        return null;
+      let call: AstNode = expr;
+      let calls = 0;
+      while (call.type === "CallExpression") {
+        if (!(call.arguments as AstNode[]).every(isShellLiteral)) return null;
+        const callee = call.callee as AstNode;
+        if (callee.type !== "MemberExpression" || callee.computed) return null;
+        const object = callee.object as AstNode;
+        const method = String((callee.property as AstNode).name);
+        if (object.type === "Identifier" && method === "getName") return null;
+        if (
+          object.type === "CallExpression" &&
+          !["getCollection", "getSiblingDB"].includes(
+            String(((object.callee as AstNode).property as AstNode)?.name),
+          ) &&
+          !modifiers.has(method)
+        )
+          return null;
+        calls++;
+        call = object;
+      }
+      if (!calls || !content.slice(node.start, node.end).startsWith("db.")) return null;
+      statements.push(compactShellStatement(content.slice(node.start, node.end)));
+    }
+    return statements;
+  } catch {
+    return null;
+  }
+}
+
+/** 选区外只注入 helper 声明, 排除选区本身, 避免 const/function 重复定义。 */
+export function selectionScript(fullContent: string, selection: string): string {
+  const start = fullContent.indexOf(selection);
+  const context =
+    start < 0
+      ? fullContent
+      : fullContent.slice(0, start) +
+        selection.replace(/[^\n]/g, " ") +
+        fullContent.slice(start + selection.length);
+  return `${extractPureHelpers(context)}\n${selection}`;
+}
+
 /** 一个要插 `await ` 的位置 */
 interface AwaitSite {
   pos: number;
+  end: number;
+  wrap: boolean;
+  alreadyAwaited: boolean;
   /** 所在函数 (null = 顶层) */
   fn: AstNode | null;
   /** null = db.* 链, 恒定要 await; 否则是具名函数调用, 被调函数变 async 时才要 */
   calleeName: string | null;
+  calleeFn?: AstNode;
 }
 
 /** 一个 `arr.forEach(cb)` 之类的调用点 */
@@ -714,8 +939,121 @@ function awaitifyViaAst(code: string): string | null {
   const unmarkable = new Set<AstNode>();
   const awaitSites: AwaitSite[] = [];
   const iterSites: IterSite[] = [];
+  const cursorLoops: AstNode[] = [];
+
+  // 工厂和游标链保持同步, 只 await 真正执行数据库操作的调用。
+  // 同时追踪 const coll=db.c / const cursor=coll.find() 这样的常用别名。
+  type DbKind = "db" | "collection" | "cursor" | "value";
+  const aliases = new Map<string, DbKind>([["db", "db"]]);
+  const cursorModifiers = new Set(["sort", "limit", "skip", "projection", "pretty", "close"]);
+  const kindOf = (node: AstNode): DbKind | undefined => {
+    if (node.type === "Identifier") return aliases.get(String(node.name));
+    if (node.type === "MemberExpression") {
+      return kindOf(node.object as AstNode) === "db" ? "collection" : undefined;
+    }
+    if (node.type !== "CallExpression") return undefined;
+    const callee = node.callee as AstNode;
+    if (callee.type !== "MemberExpression") return undefined;
+    const objectKind = kindOf(callee.object as AstNode);
+    const prop = callee.property as AstNode;
+    const method = String(callee.computed ? prop.value : prop.name);
+    if (objectKind === "db") {
+      if (method === "getSiblingDB") return "db";
+      if (method === "getCollection") return "collection";
+      return "value";
+    }
+    if (objectKind === "collection")
+      return method === "find" || method === "aggregate" ? "cursor" : "value";
+    if (objectKind === "cursor") return cursorModifiers.has(method) ? "cursor" : "value";
+    return undefined;
+  };
+  const collectAliases = (node: AstNode): void => {
+    if (
+      node.type === "VariableDeclarator" &&
+      isAstNode(node.id) &&
+      node.id.type === "Identifier" &&
+      isAstNode(node.init)
+    ) {
+      const kind = kindOf(node.init);
+      if (kind && kind !== "value") aliases.set(String(node.id.name), kind);
+    }
+    for (const child of astChildren(node)) collectAliases(child);
+  };
+  collectAliases(ast);
+  const collectFunctions = (node: AstNode): void => {
+    if (node.type === "FunctionDeclaration" && isAstNode(node.id))
+      fnByName.set(String(node.id.name), node);
+    if (node.type === "VariableDeclarator" && isAstNode(node.id) && isAstNode(node.init)) {
+      if (FUNC_TYPES.has(node.init.type)) fnByName.set(String(node.id.name), node.init);
+      if (node.init.type === "ObjectExpression") {
+        for (const prop of node.init.properties as AstNode[]) {
+          if (isAstNode(prop.value) && FUNC_TYPES.has(prop.value.type) && isAstNode(prop.key))
+            fnByName.set(
+              `${String(node.id.name)}.${String(prop.key.name ?? prop.key.value)}`,
+              prop.value,
+            );
+        }
+      }
+    }
+    for (const child of astChildren(node)) collectFunctions(child);
+  };
+  collectFunctions(ast);
+  const functionKey = (callee: AstNode): string | null => {
+    if (callee.type === "Identifier") return String(callee.name);
+    if (
+      callee.type === "MemberExpression" &&
+      !callee.computed &&
+      isAstNode(callee.object) &&
+      callee.object.type === "Identifier" &&
+      isAstNode(callee.property)
+    )
+      return `${String(callee.object.name)}.${String(callee.property.name)}`;
+    return null;
+  };
+  const collectParameterAliases = (node: AstNode): void => {
+    if (node.type === "CallExpression") {
+      const key = functionKey(node.callee as AstNode);
+      const fn = key ? fnByName.get(key) : undefined;
+      if (fn) {
+        (fn.params as AstNode[]).forEach((param, i) => {
+          const arg = (node.arguments as AstNode[])[i];
+          const kind = arg ? kindOf(arg) : undefined;
+          if (param.type === "Identifier" && kind && kind !== "value")
+            aliases.set(String(param.name), kind);
+        });
+      }
+    }
+    for (const child of astChildren(node)) collectParameterAliases(child);
+  };
+  collectParameterAliases(ast);
+  const addAwait = (
+    node: AstNode,
+    parent: AstNode | null,
+    fn: AstNode | null,
+    calleeName: string | null,
+  ) => {
+    awaitSites.push({
+      pos: node.start,
+      end: node.end,
+      fn,
+      calleeName,
+      wrap:
+        parent?.type === "MemberExpression" ||
+        (parent?.type === "CallExpression" && parent.callee === node),
+      alreadyAwaited: parent?.type === "AwaitExpression",
+    });
+  };
 
   const walk = (node: AstNode, parent: AstNode | null, fn: AstNode | null): void => {
+    if (
+      node.type === "ForOfStatement" &&
+      isAstNode(node.right) &&
+      kindOf(node.right) === "cursor"
+    ) {
+      addAwait(node.right, node, fn, null);
+      awaitSites[awaitSites.length - 1].alreadyAwaited = true;
+      if (!node.await) cursorLoops.push(node);
+    }
     if (node.type === "FunctionDeclaration") {
       const id = node.id;
       if (isAstNode(id) && typeof id.name === "string") fnByName.set(id.name, node);
@@ -751,24 +1089,16 @@ function awaitifyViaAst(code: string): string | null {
       asyncInsertPos.set(node, pos);
     }
 
-    // db.xxx / db[...]: await 整条链 (await 优先级低于成员/调用, 天然覆盖到链尾)
-    if (
-      node.type === "Identifier" &&
-      node.name === "db" &&
-      parent &&
-      parent.type === "MemberExpression"
-    ) {
-      const po = parent.object;
-      if (isAstNode(po) && po === node) {
-        awaitSites.push({ pos: node.start, fn, calleeName: null });
-      }
-    }
-
     if (node.type === "CallExpression") {
       const callee = node.callee;
-      if (isAstNode(callee) && callee.type === "Identifier" && typeof callee.name === "string") {
-        awaitSites.push({ pos: node.start, fn, calleeName: callee.name });
-      } else if (
+      if (kindOf(node) === "value") addAwait(node, parent, fn, null);
+      const key = isAstNode(callee) ? functionKey(callee) : null;
+      if (key && fnByName.has(key)) addAwait(node, parent, fn, key);
+      if (isAstNode(callee) && FUNC_TYPES.has(callee.type)) {
+        addAwait(node, parent, fn, null);
+        awaitSites[awaitSites.length - 1].calleeFn = callee;
+      }
+      if (
         isAstNode(callee) &&
         callee.type === "MemberExpression" &&
         callee.computed !== true &&
@@ -782,7 +1112,7 @@ function awaitifyViaAst(code: string): string | null {
           isAstNode(prop) && typeof prop.name === "string"
             ? ASYNC_ITER_HELPERS[prop.name]
             : undefined;
-        if (helper && isAstNode(obj) && args.length > 0) {
+        if (helper && isAstNode(obj) && kindOf(obj) !== "cursor" && args.length > 0) {
           const first = args[0];
           iterSites.push({
             callStart: node.start,
@@ -817,6 +1147,7 @@ function awaitifyViaAst(code: string): string | null {
     let changed = false;
     for (const site of awaitSites) {
       if (activeAwait.has(site)) continue;
+      if (site.calleeFn && !asyncFns.has(site.calleeFn)) continue;
       if (site.calleeName !== null && !isAsyncName(site.calleeName)) continue;
       activeAwait.add(site);
       if (site.fn && !asyncFns.has(site.fn)) {
@@ -838,6 +1169,9 @@ function awaitifyViaAst(code: string): string | null {
   }
 
   const edits: SrcEdit[] = [];
+  for (const loop of cursorLoops) {
+    edits.push({ start: loop.start + 3, end: loop.start + 3, text: " await", order: 0, span: 0 });
+  }
   for (const f of asyncFns) {
     if (alreadyAsync.has(f) || unmarkable.has(f)) continue;
     const pos = asyncInsertPos.get(f);
@@ -858,7 +1192,16 @@ function awaitifyViaAst(code: string): string | null {
     edits.push({ start: site.objEnd, end: parenPos + 1, text: ", ", order: 1, span: 0 });
   }
   for (const site of activeAwait) {
-    edits.push({ start: site.pos, end: site.pos, text: "await ", order: 2, span: 0 });
+    if (site.alreadyAwaited || [...activeIter].some((iter) => iter.callStart === site.pos))
+      continue;
+    edits.push({
+      start: site.pos,
+      end: site.pos,
+      text: site.wrap ? "(await " : "await ",
+      order: 2,
+      span: 0,
+    });
+    if (site.wrap) edits.push({ start: site.end, end: site.end, text: ")", order: -2, span: 0 });
   }
   // 顶层最后一条表达式语句 -> return, 脚本的"最后一个表达式"当结果显示
   const topBody = Array.isArray(ast.body) ? ast.body.filter(isAstNode) : [];
@@ -888,6 +1231,72 @@ function awaitifyViaAst(code: string): string | null {
     return null;
   }
   return out;
+}
+
+/** 会把里面的 db 调用变成"依赖上下文"的语法结构 —— 这些里面的 db 语句不能单拎出来跑 */
+const NESTING_TYPES = new Set([
+  "FunctionDeclaration",
+  "FunctionExpression",
+  "ArrowFunctionExpression",
+  "IfStatement",
+  "ForStatement",
+  "ForInStatement",
+  "ForOfStatement",
+  "WhileStatement",
+  "DoWhileStatement",
+  "TryStatement",
+  "SwitchStatement",
+  "BlockStatement",
+  "LabeledStatement",
+]);
+
+/**
+ * 内容里是否存在**嵌套**的 db 调用 (在函数体 / if / for / try / forEach 回调里)。
+ *
+ * 这种脚本必须整段走 script mode: 逐条抽出来单独执行会丢掉上下文 ——
+ * `function ensure(coll){ db.getCollection(coll).createIndex(...) }` 被单拎出来时
+ * `coll` 根本不存在, 而 `db.createCollection(c)` 这种 db 级方法拆出来后
+ * 后端只会回 "格式错误, 需要 db.collection.method(...)"。
+ *
+ * 解析不了时退回一个保守的正则: 有缩进的 db. 行 + 同文件里有 function/if/for。
+ */
+export function hasNestedDbCall(content: string): boolean {
+  const code = stripUseStatements(content);
+  let ast: AstNode;
+  try {
+    ast = Parser.parse(code, {
+      ecmaVersion: "latest",
+      allowAwaitOutsideFunction: true,
+      allowReturnOutsideFunction: true,
+    }) as unknown as AstNode;
+  } catch {
+    return (
+      /(^|\n)[ \t]+db\s*[.[]/.test(content) &&
+      /\b(function|=>|if\s*\(|for\s*\(|forEach)\b/.test(content)
+    );
+  }
+
+  let found = false;
+  const walk = (node: AstNode, parent: AstNode | null, nested: boolean): void => {
+    if (found) return;
+    if (
+      nested &&
+      node.type === "Identifier" &&
+      node.name === "db" &&
+      parent &&
+      parent.type === "MemberExpression"
+    ) {
+      const po = parent.object;
+      if (isAstNode(po) && po === node) {
+        found = true;
+        return;
+      }
+    }
+    const nextNested = nested || NESTING_TYPES.has(node.type);
+    for (const child of astChildren(node)) walk(child, node, nextNested);
+  };
+  walk(ast, null, false);
+  return found;
 }
 
 /**
@@ -1067,19 +1476,22 @@ function awaitifyDbCallsScan(code: string): string {
 /**
  * 在 webview JS 引擎里**完整执行**一段命令式脚本。
  * - db 读操作 (findOne/find().toArray()/countDocuments/...) 真的发后端查询拿真实数据;
- * - db 写操作收集进 ops (不立即执行), 由调用方跑完后批量发后端;
+ * - db 写操作交给 runWrite 立即执行, 后续语句可读取写入结果; 未传时仅收集;
  * - print()/printjson() 输出被捕获进 output。
  * 任意环节抛错 -> error 带信息, ops/output 给出错前已收集的部分。
  *
  * @param loadedHelpers  由 load("...") 引入的外部文件内容 (已拼接好)。
  * @param runRead        把重建好的 db 读语句发后端执行的回调。
+ * @param runWrite       写操作执行回调; 返回真实结果, 抛错可被脚本的 try/catch 捕获。
  */
 export async function collectScriptOps(
   fullContent: string,
   loadedHelpers: string,
   runRead: ScriptReadRunner,
+  runWrite?: ScriptWriteRunner,
+  database = "",
 ): Promise<ScriptRunResult> {
-  const merged = `${stripUseStatements(loadedHelpers)}\n${stripUseStatements(fullContent)}`;
+  const merged = `${prepareShellScript(loadedHelpers)}\n${prepareShellScript(fullContent)}`;
   const code = awaitifyDbCalls(merged);
 
   const body = `
@@ -1093,22 +1505,26 @@ const printjson = (x) => { __out__.push(JSON.stringify(x, null, 2)); };
 // Date 实例要渲染成 {$date}, 否则 JSON.stringify 把它变成普通字符串, 查询条件就对不上了
 const __keepDates__ = function (key, val) {
   const raw = this[key];
-  return raw instanceof Date ? { $date: raw.toISOString() } : val;
+  if (raw instanceof Date) return { $date: raw.toISOString() };
+  if (raw instanceof RegExp) return { $regularExpression: { pattern: raw.source, options: raw.flags } };
+  if (typeof raw === 'bigint') return { $numberLong: String(raw) };
+  return val;
 };
 const __renderArgs__ = (args) =>
   args.map((a) => (a === undefined ? 'undefined' : JSON.stringify(a, __keepDates__))).join(', ');
 // 串行版数组方法: awaitify 把含 db 调用的 arr.forEach(cb) 改写成 await __aForEach__(arr, cb),
 // 因为原生 forEach/map 不会等 async 回调 (顺序乱, 结果全是 Promise)。
-const __aForEach__ = async (arr, fn, thisArg) => { const a = Array.from(arr); for (let i = 0; i < a.length; i++) await fn.call(thisArg, a[i], i, a); };
-const __aMap__ = async (arr, fn, thisArg) => { const a = Array.from(arr); const r = []; for (let i = 0; i < a.length; i++) r.push(await fn.call(thisArg, a[i], i, a)); return r; };
-const __aFilter__ = async (arr, fn, thisArg) => { const a = Array.from(arr); const r = []; for (let i = 0; i < a.length; i++) { if (await fn.call(thisArg, a[i], i, a)) r.push(a[i]); } return r; };
-const __aSome__ = async (arr, fn, thisArg) => { const a = Array.from(arr); for (let i = 0; i < a.length; i++) { if (await fn.call(thisArg, a[i], i, a)) return true; } return false; };
-const __aEvery__ = async (arr, fn, thisArg) => { const a = Array.from(arr); for (let i = 0; i < a.length; i++) { if (!(await fn.call(thisArg, a[i], i, a))) return false; } return true; };
-const __aFind__ = async (arr, fn, thisArg) => { const a = Array.from(arr); for (let i = 0; i < a.length; i++) { if (await fn.call(thisArg, a[i], i, a)) return a[i]; } return undefined; };
-const __aFindIndex__ = async (arr, fn, thisArg) => { const a = Array.from(arr); for (let i = 0; i < a.length; i++) { if (await fn.call(thisArg, a[i], i, a)) return i; } return -1; };
+const __aForEach__ = async (arr, fn, thisArg) => { const a = Array.from(await arr); for (let i = 0; i < a.length; i++) await fn.call(thisArg, a[i], i, a); };
+const __aMap__ = async (arr, fn, thisArg) => { const a = Array.from(await arr); const r = []; for (let i = 0; i < a.length; i++) r.push(await fn.call(thisArg, a[i], i, a)); return r; };
+const __aFilter__ = async (arr, fn, thisArg) => { const a = Array.from(await arr); const r = []; for (let i = 0; i < a.length; i++) { if (await fn.call(thisArg, a[i], i, a)) r.push(a[i]); } return r; };
+const __aSome__ = async (arr, fn, thisArg) => { const a = Array.from(await arr); for (let i = 0; i < a.length; i++) { if (await fn.call(thisArg, a[i], i, a)) return true; } return false; };
+const __aEvery__ = async (arr, fn, thisArg) => { const a = Array.from(await arr); for (let i = 0; i < a.length; i++) { if (!(await fn.call(thisArg, a[i], i, a))) return false; } return true; };
+const __aFind__ = async (arr, fn, thisArg) => { const a = Array.from(await arr); for (let i = 0; i < a.length; i++) { if (await fn.call(thisArg, a[i], i, a)) return a[i]; } return undefined; };
+const __aFindIndex__ = async (arr, fn, thisArg) => { const a = Array.from(await arr); for (let i = 0; i < a.length; i++) { if (await fn.call(thisArg, a[i], i, a)) return i; } return -1; };
 const __aFlatMap__ = async (arr, fn, thisArg) => (await __aMap__(arr, fn, thisArg)).flat(1);
 async function __aReduce__(arr, fn, ...rest) {
-  const a = Array.from(arr); let acc; let i = 0;
+  const a = Array.from(await arr); let acc; let i = 0;
+  if (!rest.length && !a.length) throw new TypeError('Reduce of empty array with no initial value');
   if (rest.length) acc = rest[0]; else { acc = a[0]; i = 1; }
   for (; i < a.length; i++) acc = await fn(acc, a[i], i, a);
   return acc;
@@ -1158,61 +1574,93 @@ const __hydrate__ = (v) => {
   for (const k of keys) v[k] = __hydrate__(v[k]);
   return v;
 };
+const __write__ = async (render, method, args) => {
+  __ops__.push({ collRender: render, method, args });
+  if (!__runWrite__) {
+    return render === 'db' ? { ok: 1 } : __ack__(method);
+  }
+  const r = await __runWrite__(render + '.' + method + '(' + __renderArgs__(args) + ')');
+  return r.documents.length ? __hydrate__(r.documents[0]) : null;
+};
 // 把"最终解析为数组的 Promise"包装成既可 await、又能直接链式调用数组方法的对象,
 // 让 mongosh 传统同步写法 db.coll.find().toArray().map(...).filter(...) 成立
 // (toArray 实际是异步的, 直接 .map 会报 "map is not a function")。
-const __thenableArray__ = (p) => new Proxy(function () {}, {
-  get(_, m) {
-    if (m === 'then' || m === 'catch' || m === 'finally') {
-      const f = p[m];
-      return typeof f === 'function' ? f.bind(p) : f;
-    }
-    // 任意数组方法/属性: 解析后再应用, 结果继续包一层, 保持可链式 & 可 await
-    return (...args) =>
-      __thenableArray__(
+const __bindThen__ = (p, k) => {
+  const f = p[k];
+  return typeof f === 'function' ? f.bind(p) : f;
+};
+// 成员包装: 既可以当方法调用 (x.indexOf('a')), 也可以直接 await 取属性 (x.length)
+const __thenableMember__ = (p, m) => {
+  const valueOf = () => p.then((arr) => (arr == null ? undefined : arr[m]));
+  return new Proxy(function () {}, {
+    get(_, k) {
+      if (k === 'then' || k === 'catch' || k === 'finally') return __bindThen__(valueOf(), k);
+      return __thenableMember__(valueOf(), k);
+    },
+    apply(_t, _this, args) {
+      return __thenableArray__(
         p.then((arr) => {
           const v = arr == null ? undefined : arr[m];
           return typeof v === 'function' ? v.apply(arr, args) : v;
         }),
       );
+    },
+  });
+};
+const __thenableArray__ = (p) => new Proxy(function () {}, {
+  get(_, m) {
+    if (m === 'then' || m === 'catch' || m === 'finally') return __bindThen__(p, m);
+    // 任意数组方法/属性: 解析后再应用, 结果继续包一层, 保持可链式 & 可 await
+    return __thenableMember__(p, m);
   },
 });
 // 游标: 链式方法累积, 终结方法 (toArray/forEach/...) 才真去后端查
 const __mkCursor__ = (render, baseMethod, baseArgs) => {
   const chain = [];
+  let pending;
+  let position = 0;
   const stmt = () => {
     let s = render + '.' + baseMethod + '(' + __renderArgs__(baseArgs) + ')';
     for (const ch of chain) s += '.' + ch.method + '(' + __renderArgs__(ch.args) + ')';
     return s;
   };
+  const docs = () => pending ??= __runRead__(stmt()).then((r) => r.documents.map(__hydrate__));
   const cur = new Proxy(function () {}, {
     get(_, m) {
+      if (m === Symbol.asyncIterator) return async function* () {
+        const a = await docs();
+        while (position < a.length) yield a[position++];
+      };
       const mm = String(m);
       // 让游标本身可 await: await db.coll.find({}) 直接拿文档数组
       // (不实现 then 的话 await 会把它当 thenable 挂住, 永远不 resolve)
       if (mm === 'then' || mm === 'catch' || mm === 'finally') {
-        const p = (async () => (await __runRead__(stmt())).documents.map(__hydrate__))();
+        const p = docs().then((a) => a.slice(position));
         const f = p[mm];
         return typeof f === 'function' ? f.bind(p) : f;
       }
-      if (mm === 'toArray') return () => __thenableArray__((async () => (await __runRead__(stmt())).documents.map(__hydrate__))());
-      if (mm === 'forEach') return async (fn) => { for (const d of (await __runRead__(stmt())).documents) fn(__hydrate__(d)); };
-      if (mm === 'map') return (fn) => __thenableArray__((async () => (await __runRead__(stmt())).documents.map(__hydrate__).map(fn))());
+      if (mm === 'toArray') return () => __thenableArray__((async () => { const a = await docs(); const remaining = a.slice(position); position = a.length; return remaining; })());
+      if (mm === 'forEach') return async (fn) => { const a = await docs(); while (position < a.length) await fn(a[position++]); };
+      if (mm === 'map') return (fn) => __thenableArray__((async () => { const a = await docs(); const out = []; while (position < a.length) out.push(await fn(a[position++])); return out; })());
       if (mm === 'count' || mm === 'size' || mm === 'itcount' || mm === 'length')
-        return async () => (await __runRead__(stmt())).count;
-      if (mm === 'hasNext') return async () => (await __runRead__(stmt())).documents.length > 0;
+        return async () => (await docs()).length;
+      if (mm === 'hasNext') return async () => position < (await docs()).length;
       if (mm === 'next' || mm === 'tryNext')
-        return async () => { const d = (await __runRead__(stmt())).documents; return d.length ? __hydrate__(d[0]) : null; };
-      if (mm === 'pretty' || mm === 'explain' || mm === 'close') return () => cur;
-      if (mm === Symbol.iterator) return function* () {};
-      // 其它当链式 (sort/limit/skip/projection/...)
-      return (...a) => { chain.push({ method: mm, args: a }); return cur; };
+        return async () => { const a = await docs(); return position < a.length ? a[position++] : null; };
+      if (mm === 'pretty') return () => cur;
+      if (mm === 'close') return () => { pending = Promise.resolve([]); position = 0; };
+      if (['sort', 'limit', 'skip', 'projection'].includes(mm)) return (...a) => {
+        if (pending) throw new Error('游标已开始读取, 不能再修改 ' + mm);
+        chain.push({ method: mm, args: a }); return cur;
+      };
+      throw new Error('不支持的游标方法: ' + mm);
     },
   });
   return cur;
 };
 const __mkColl__ = (render) => new Proxy({}, {
   get(_, m) {
+    if (m === 'then' || m === 'catch' || m === 'finally' || typeof m === 'symbol') return undefined;
     const method = String(m);
     // find/aggregate 同步返回游标 (这样 .toArray() 能链上去再 await)
     if (method === 'find' || method === 'aggregate') {
@@ -1220,49 +1668,67 @@ const __mkColl__ = (render) => new Proxy({}, {
     }
     // 索引巡检脚本常用: 走后端 listIndexes, 拿 mongosh 同款索引文档
     if (method === 'getIndexes' || method === 'listIndexes') {
-      return async () => (await __runRead__(render + '.getIndexes()')).documents.map(__hydrate__);
+      return () => __thenableArray__((async () =>
+        (await __runRead__(render + '.getIndexes()')).documents.map(__hydrate__)
+      )());
     }
     // distinct 返回数组: 用 thenableArray 让 .distinct(...).map(...) 也能链式
     if (method === 'distinct') {
       return (...args) => __thenableArray__((async () =>
-        (await __runRead__(render + '.distinct(' + __renderArgs__(args) + ')')).documents.map(__hydrate__)
+        (await __runRead__(render + '.distinct(' + __renderArgs__(args) + ')')).documents.map((d) => __hydrate__(d && typeof d === 'object' && '_index' in d && 'value' in d ? d.value : d))
       )());
     }
     return async (...args) => {
       if (__WRITE__.has(method)) {
-        __ops__.push({ collRender: render, method, args });
-        return __ack__(method);
+        return __write__(render, method, args);
       }
       if (method === 'findOne') {
         const r = await __runRead__(render + '.findOne(' + __renderArgs__(args) + ')');
         return r.documents.length ? __hydrate__(r.documents[0]) : null;
       }
       if (method === 'countDocuments' || method === 'count' || method === 'estimatedDocumentCount') {
-        const r = await __runRead__(render + '.countDocuments(' + __renderArgs__(args) + ')');
+        const r = await __runRead__(render + '.' + (method === 'count' ? 'countDocuments' : method) + '(' + __renderArgs__(args) + ')');
         return r.count;
       }
-      // 未知方法当读处理
-      const r = await __runRead__(render + '.find(' + __renderArgs__(args) + ')');
-      return r.documents.map(__hydrate__);
+      throw new Error('不支持的集合方法: ' + method);
     };
   },
 });
-const db = new Proxy({}, {
+const __mkDb__ = (render, name) => new Proxy({}, {
   get(_, prop) {
+    if (prop === 'then' || prop === 'catch' || prop === 'finally' || typeof prop === 'symbol') return undefined;
     if (prop === 'getCollection') {
-      return (name) => __mkColl__('db.getCollection(' + JSON.stringify(String(name)) + ')');
+      return (coll) => __mkColl__(render + '.getCollection(' + JSON.stringify(String(coll)) + ')');
     }
-    if (prop === 'getSiblingDB') return () => db;
-    if (prop === 'getName') return () => '';
+    if (prop === 'getSiblingDB') return (sibling) => __mkDb__('db.getSiblingDB(' + JSON.stringify(String(sibling)) + ')', String(sibling));
+    if (prop === 'getName') return () => name;
+    // 返回 thenableArray 而不是裸 Promise: awaitify 的 await 加在整条链最前面
+    // (await db.getCollectionNames().indexOf(x)), 链式方法是在 await 之前调的,
+    // 裸 Promise 上没有 indexOf/includes/map, 会报 "is not a function"。
     if (prop === 'getCollectionNames') {
-      return async () => (await __runRead__('db.getCollectionNames()')).documents.map((d) => d.name);
+      return () => __thenableArray__((async () =>
+        (await __runRead__(render + '.getCollectionNames()')).documents.map((d) => d.name)
+      )());
     }
     if (prop === 'getCollectionInfos') {
-      return async () => (await __runRead__('db.getCollectionInfos()')).documents;
+      return (...args) => __thenableArray__((async () =>
+        (await __runRead__(render + '.getCollectionInfos(' + __renderArgs__(args) + ')')).documents
+      )());
     }
-    return __mkColl__('db.' + String(prop));
+    // db 级写操作和集合级写操作共用执行回调
+    if (['createCollection', 'dropCollection', 'createUser', 'dropUser'].includes(prop)) {
+      return (...args) => __write__(render, String(prop), args);
+    }
+    if (['getUser', 'getUsers', 'getRole', 'getRoles'].includes(prop)) return async (...args) => {
+      const r = await __runRead__(render + '.' + prop + '(' + __renderArgs__(args) + ')');
+      return prop === 'getUser' || prop === 'getRole' ? __hydrate__(r.documents[0] ?? null) : r.documents.map(__hydrate__);
+    };
+    return __mkColl__(/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(String(prop))
+      ? render + '.' + String(prop)
+      : render + '.getCollection(' + JSON.stringify(String(prop)) + ')');
   },
 });
+let db = __mkDb__('db', __database__);
 let __err__ = null;
 let __value__ = undefined;
 try {
@@ -1281,8 +1747,8 @@ return { ops: __ops__, output: __out__, error: __err__, value: __value__ };
       ...args: string[]
     ) => (...a: unknown[]) => Promise<unknown>;
     // eslint-disable-next-line new-cap
-    const fn = new AsyncFunction("__WRITE__", "__runRead__", body);
-    const result = (await fn(WRITE_METHODS, runRead)) as {
+    const fn = new AsyncFunction("__WRITE__", "__runRead__", "__runWrite__", "__database__", body);
+    const result = (await fn(WRITE_METHODS, runRead, runWrite, database)) as {
       ops?: unknown;
       output?: unknown;
       error?: unknown;

@@ -8,12 +8,12 @@ import { listen } from "@tauri-apps/api/event";
 import { useConnectionStore } from "@/stores/connection";
 import {
   collectScriptOps,
-  extractDbStatements,
+  directDbStatements,
   extractLoadPaths,
+  selectionScript,
   extractPureHelpers,
   needsPreEvaluation,
   preEvaluateStatement,
-  scriptOpToStatement,
 } from "@/utils/query-preeval";
 
 /** load("...") 引用是不是绝对文件系统路径 (Windows 盘符 / UNC / Unix 绝对路径) */
@@ -46,31 +46,19 @@ async function readLoadedHelpers(
   visited: Set<string>,
   depth: number,
 ): Promise<string> {
-  if (depth > 5) return "";
+  if (depth > 5) throw new Error("load() 引用层级超过 5 层");
   let acc = "";
   for (const path of extractLoadPaths(content)) {
     const norm = path.replace(/\\/g, "/");
     if (visited.has(norm)) continue;
     visited.add(norm);
     const fileContent = await resolveLoadContent(path);
-    if (fileContent == null) continue; // 读不到 -> 跳过, 不阻断
+    if (fileContent == null) throw new Error(`无法加载脚本: ${path}`);
     // 先递归处理被引入文件里的 load()
     const nested = await readLoadedHelpers(fileContent, visited, depth + 1);
     acc += `${nested}\n// ===== loaded: ${path} =====\n${fileContent}\n`;
   }
   return acc;
-}
-
-/**
- * 检测脚本是否把 db 读操作绑到了变量上 (read-then-write 模式).
- * 例如: `var player = db.player.findOne(...)` —— 这种模式必须走完整 script mode,
- * 因为 preEvaluateStatement 里 db 是只捕获不执行的 Proxy, 变量拿到的是 Proxy 不是真数据,
- * 后续 `player._id` 求值会得到一个函数, JSON.stringify 失败 -> 后端报 "expected value".
- */
-function hasDbReadInVar(content: string): boolean {
-  // 先把字符串字面量替成空占位, 避免 var x = "db.xxx" 误判
-  const noStrings = content.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/'(?:[^'\\]|\\.)*'/g, "''");
-  return /\b(?:var|let|const)\s+[\w$]+\s*=\s*[^;\n]*\bdb\./m.test(noStrings);
 }
 
 /**
@@ -474,71 +462,32 @@ export const useEditorStore = defineStore("editor", () => {
       return;
     }
 
-    // read-then-write 脚本: 把整段交给 script mode (preEval 单语句拿不到 var 里的真实 db 读数据).
-    // 关键: 仅在用户跑"整段"或选区本身就含 var=db.xxx 的读绑定时才升级到 script mode;
-    // 如果用户明确选中了一条自包含的 db.xxx 语句 (例如调试时只想跑 `db.user.find({})`),
-    // 不能因为整段脚本里别处有 read-then-write 模式就把它当脚本跑.
-    const explicitSelection = queryText !== undefined;
-    const escalateToScript = explicitSelection
-      ? hasDbReadInVar(text) // 选区里自己有 var=db.xxx 才升级
-      : hasDbReadInVar(tab.content); // 跑整段时按整段判断
-    if (needsPreEvaluation(tab.content) && escalateToScript) {
-      await executeScript(tab, explicitSelection ? text : tab.content);
+    // Run 和 Run All 使用同一套 AST 判断: 纯数据库调用才逐条执行。
+    // 任何声明、输出、控制流或嵌套表达式都交给脚本引擎, 不再抽取并丢弃其它代码。
+    const statements = directDbStatements(text);
+    const selectionNeedsHelpers = queryText !== undefined && needsPreEvaluation(tab.content);
+    if (statements === null || selectionNeedsHelpers) {
+      const code =
+        queryText !== undefined && text !== tab.content.trim()
+          ? selectionScript(tab.content, text)
+          : text;
+      await executeScript(tab, text, code);
       return;
     }
-
-    // 多条顶层 db.* / use 语句 -> 逐条顺序执行, 每条一个结果 tab.
-    // 关键: 无论整段是否以 db. 开头都要在这里拆。之前多语句拆分只写在下面
-    // "不以 db. 开头" 的分支里, 于是「全选一串 `db.coll.updateOne(...);` 点 Run」时,
-    // 整段被当成单条查询直接丢给后端, execute_shell_query 只解析第一条 -> 只有一条生效。
-    // helper / read-then-write 脚本已在上面 escalateToScript 处理; 这里只认
-    // "纯粹一串独立 db.* 语句" (不需要预求值的情形)。单条(含跨行链式)会返回 length===1,
-    // 落到下面单查询路径, 行为不变。
-    if (!needsPreEvaluation(text)) {
-      const topStmts = extractDbStatements(text);
-      if (topStmts.length > 1) {
-        for (const s of topStmts) {
-          await executeQuery(editorTabId, s);
-        }
-        return;
+    if (statements.length === 0) return;
+    if (statements.length > 1) {
+      for (const statement of statements) {
+        await executeQuery(editorTabId, statement);
+        if (
+          tab.resultTabs.some(
+            (result) => result.id === tab.activeResultTabId && (result.error || result.aborted),
+          )
+        )
+          break;
       }
+      return;
     }
-
-    // 选中的不是直接以 db. 开头 (例如选了 "helper 函数 + 查询" 整段):
-    //   - 里面有多条 db.xxx 语句 -> 逐条顺序执行 (迁移脚本 = helper + 一堆 createIndex)
-    //   - 里面只有一条 db.xxx    -> 抽出那条走预求值 (helper + 单查询的调试场景)
-    //   - 完全没有 db 语句、又有 helper/load -> 走脚本模式, 但**只跑选区**:
-    //     拼 "tab.content 里的纯 helper (函数 + 字面量 var)" + "选区" 成迷你脚本.
-    //     这样脚本里其它 print() / db read / 控制流不会被跑掉.
-    let runText = text;
-    if (!stripped.startsWith("db.") && !stripped.startsWith("use ")) {
-      const dbStmts = extractDbStatements(text);
-      if (dbStmts.length > 1) {
-        // 多条 db 语句 -> 逐条执行, 每条一个结果 tab.
-        // (之前这里只取最后一条 dbStmts[length-1], 前面所有语句被静默丢弃 ->
-        //  全选一个多语句迁移脚本点 Run 时, 只有最后一条 createIndex 生效。)
-        for (const s of dbStmts) {
-          await executeQuery(editorTabId, s);
-        }
-        return;
-      }
-      if (dbStmts.length === 1) {
-        runText = dbStmts[0];
-      } else if (needsPreEvaluation(tab.content)) {
-        // 用户跑整段时, text 已经包含整个脚本 -> 不需要拼 miniScript (拼 helper + 选区
-        // 是为了 "选了非 db.* 行只跑选区" 场景). 整段直接走 executeScript 用默认
-        // codeToRun = tab.content, 避免 extractPureHelpers 把跨多行 var 截一行
-        // 引入 "var X={" 不闭合的语法错.
-        const isWholeContent = text.trim() === tab.content.trim();
-        if (isWholeContent) {
-          await executeScript(tab, text);
-        } else {
-          const miniScript = `${extractPureHelpers(tab.content)}\n${text}`;
-          await executeScript(tab, text, miniScript);
-        }
-        return;
-      }
-    }
+    const runText = statements[0];
 
     // 预求值: helper 函数调用 / load() 引入 -> 纯 JSON 参数. resolved 同时存进 result tab,
     // 翻页时直接复用 resolved 文本, 无需重复求值.
@@ -567,13 +516,13 @@ export const useEditorStore = defineStore("editor", () => {
   }
 
   /**
-   * 脚本最后一个表达式 -> 结果文档列表; 不适合当结果 (undefined / 空数组 / 标量) 返回 null。
+   * 脚本最后一个表达式 -> 结果文档列表; undefined 表示没有返回值。
    * 对象数组直接当文档; 单个对象包成一条; 标量数组包成 `{ value }`。
    */
   function scriptValueDocs(value: unknown): Record<string, unknown>[] | null {
-    if (value === undefined || value === null) return null;
+    if (value === undefined) return null;
+    if (value === null) return [{ value: null }];
     if (Array.isArray(value)) {
-      if (value.length === 0) return null;
       return value.map((v) =>
         v !== null && typeof v === "object" && !Array.isArray(v)
           ? (v as Record<string, unknown>)
@@ -581,12 +530,12 @@ export const useEditorStore = defineStore("editor", () => {
       );
     }
     if (typeof value === "object") return [value as Record<string, unknown>];
-    return null;
+    return [{ value }];
   }
 
   /**
    * 脚本模式执行: 命令式脚本在 webview JS 引擎里跑一遍 ——
-   * db 读操作真发后端拿数据, 写操作收集后批量执行, print() 输出捕获展示。
+   * db 读写操作按脚本顺序发后端执行, print() 输出捕获展示。
    *
    * @param execCode 实际丢给 collectScriptOps 跑的代码; 不传则用 tab.content 整段.
    *                 用户选了非 db.* 行 (例如 `print(...)`) 跑时, executeQuery 会传
@@ -596,76 +545,71 @@ export const useEditorStore = defineStore("editor", () => {
   async function executeScript(tab: EditorTab, text: string, execCode?: string) {
     const rt = spawnResultTab(tab, "find", text);
     if (!rt) return;
-    // 只读连接早拦: 脚本模式会在 webview 里跑用户的 for 循环 / load() 进来的 helper,
-    // 里面常含 insert/update/delete (例如 batchGenDolls 这种造数脚本) -> 即使后端
-    // run_script_ops 会拒绝, 前端在 collectScriptOps 里跑循环 + 串行 await read 也
-    // 可能让用户以为"一直转圈". 直接在入口拒绝, 给明确提示。
-    try {
-      const connStore = useConnectionStore();
-      if (connStore.isReadOnly(tab.connectionId)) {
-        rt.error = "只读连接: 不允许执行脚本 (脚本可能包含 insert/update/delete 等写操作)";
-        rt.loading = false;
-        return;
-      }
-    } catch {
-      /* store not ready, 放行让后续逻辑处理 */
-    }
+    const { connectionId, database, content: sourceContent } = tab;
+    const codeToRun = execCode ?? text;
     const start = Date.now();
     try {
-      const loadedHelpers = await readLoadedHelpers(tab.content, new Set(), 0);
-      // 脚本里的 db 读操作真去后端执行 (read-then-write 脚本需要真实数据)
+      const loaded = await readLoadedHelpers(sourceContent, new Set(), 0);
+      const loadedHelpers =
+        text.trim() === sourceContent.trim() ? loaded : extractPureHelpers(loaded);
+      // 每次调用前检查取消, 防止 Stop 后继续发送后续读写。
       const runRead = async (statement: string) => {
-        const res = await queryApi.runQuery(tab.connectionId, tab.database, statement, 0, 1000);
-        return { documents: res.documents, count: res.count };
+        if (rt.aborted) throw new Error("已取消");
+        try {
+          const res = await queryApi.runQuery(connectionId, database, statement);
+          return { documents: res.documents, count: res.count };
+        } catch (e) {
+          throw new Error(friendlyError(e));
+        }
       };
-      const codeToRun = execCode ?? tab.content;
-      const { ops, output, error, value } = await collectScriptOps(codeToRun, loadedHelpers, runRead);
+      const summary = { total: 0, ok: 0, failed: 0, firstError: null as string | null };
+      const runWrite = async (statement: string) => {
+        if (rt.aborted) throw new Error("已取消");
+        if (useConnectionStore().isReadOnly(connectionId))
+          throw new Error("只读连接: 不允许执行写操作");
+        summary.total++;
+        rt.scriptProgress = { done: summary.ok + summary.failed, ...summary };
+        try {
+          const res = await queryApi.runQuery(connectionId, database, statement);
+          summary.ok++;
+          return { documents: res.documents, count: res.count };
+        } catch (e) {
+          summary.failed++;
+          summary.firstError ??= friendlyError(e);
+          throw new Error(friendlyError(e));
+        } finally {
+          rt.scriptProgress = { done: summary.ok + summary.failed, ...summary };
+        }
+      };
+      const { output, error, value } = await collectScriptOps(
+        codeToRun,
+        loadedHelpers,
+        runRead,
+        runWrite,
+        database,
+      );
       if (rt.aborted) return;
 
+      // 即使脚本出错, 也保留错误前的输出和已执行写操作数量。
+      if (output.length > 0) appendConsole(tab, output);
       if (error) {
         rt.error = `脚本执行出错: ${error}`;
-        rt.loading = false;
+        if (summary.total > 0) {
+          rt.error += `\n写操作: ${summary.ok} 成功 / ${summary.failed} 失败 (共 ${summary.total}); 已成功的写入不会自动回滚。`;
+        }
+        tab.activeResultTabId = rt.id;
         return;
       }
-
-      // 收集到写操作 -> 批量发后端执行
-      let summary: {
-        total: number;
-        ok: number;
-        failed: number;
-        firstError: string | null;
-        elapsedMs: number;
-      } | null = null;
-      if (ops.length > 0) {
-        const statements = ops.map(scriptOpToStatement);
-        // 生成 runId 让后端 emit `script:progress` 事件能匹配回当前 result tab
-        const runId = crypto.randomUUID();
-        rt.currentScriptRunId = runId;
-        rt.scriptProgress = { done: 0, total: statements.length, ok: 0, failed: 0 };
-        summary = await invoke("run_script_ops", {
-          request: {
-            connectionId: tab.connectionId,
-            database: tab.database,
-            statements,
-            runId,
-          },
-        });
-        if (rt.aborted) return;
-        // 跑完清空进度条
-        rt.currentScriptRunId = null;
-        rt.scriptProgress = undefined;
-      }
-
-      // print() 输出单独进 Console 结果页
-      if (output.length > 0) appendConsole(tab, output);
 
       // 脚本最后一个表达式的值 (mongosh 习惯: 末尾写 `results;` 就把它当结果看) ->
       // 直接当结果文档展示, 比只给一句"写操作 0 条"有用得多
       const valueDocs = scriptValueDocs(value);
       if (valueDocs) {
+        rt.localDocuments = valueDocs;
+        const pageDocs = valueDocs.slice(0, rt.pageSize);
         rt.result = {
-          documents: valueDocs,
-          count: valueDocs.length,
+          documents: pageDocs,
+          count: pageDocs.length,
           totalCount: valueDocs.length,
           executionTimeMs: Date.now() - start,
         };
@@ -675,14 +619,14 @@ export const useEditorStore = defineStore("editor", () => {
 
       // 结果文档: 写操作汇总
       const doc: Record<string, unknown> = {};
-      if (summary) {
+      if (summary.total > 0) {
         doc["写操作"] = `${summary.ok} 成功 / ${summary.failed} 失败 (共 ${summary.total})`;
         if (summary.firstError) doc["首个错误"] = summary.firstError;
       } else {
         doc["写操作"] = "无 (脚本只有读操作, 或写操作被注释掉了)";
       }
       if (output.length > 0) doc["脚本输出"] = `${output.length} 行 -> 见 Console 结果页`;
-      else if (!summary) doc["提示"] = "脚本跑完了, 但既没有写操作也没有 print 输出。";
+      else if (summary.total === 0) doc["提示"] = "脚本跑完了, 但既没有写操作也没有 print 输出。";
 
       rt.result = {
         documents: [doc],
@@ -696,6 +640,7 @@ export const useEditorStore = defineStore("editor", () => {
       if (rt.aborted) return;
       rt.error = friendlyError(e);
     } finally {
+      rt.scriptProgress = undefined;
       if (!rt.aborted) rt.loading = false;
     }
   }
@@ -705,43 +650,7 @@ export const useEditorStore = defineStore("editor", () => {
    * 没有可拆分的 db 语句、但有 helper/load -> 退回脚本模式整体跑。
    */
   async function executeAll(editorTabId: string) {
-    const tab = tabs.value.find((t) => t.id === editorTabId);
-    if (!tab) return;
-    const content = tab.content.trim();
-    if (!content) return;
-    const stripped = stripJsCommentsInline(content).trim();
-    if (!stripped) return;
-
-    const isShowDbs = /^show\s+(dbs|databases)\b/.test(stripped);
-    if (!tab.database && !isShowDbs) {
-      const rt = spawnResultTab(tab, "find", content);
-      if (rt) {
-        rt.error = "请先选择数据库 (工具栏右侧的数据库下拉)";
-        rt.loading = false;
-      }
-      return;
-    }
-
-    // read-then-write 脚本: 同样必须整段走 script mode
-    if (needsPreEvaluation(tab.content) && hasDbReadInVar(tab.content)) {
-      await executeScript(tab, content);
-      return;
-    }
-
-    const statements = extractDbStatements(content);
-    if (statements.length === 0) {
-      if (needsPreEvaluation(tab.content)) {
-        await executeScript(tab, content);
-      } else {
-        // 单条普通语句 (整段就是一条 db.xxx 或 use)
-        await executeQuery(editorTabId, content);
-      }
-      return;
-    }
-    // 逐条顺序执行, 每条一个结果 tab
-    for (const stmt of statements) {
-      await executeQuery(editorTabId, stmt);
-    }
+    await executeQuery(editorTabId);
   }
 
   /**
@@ -819,6 +728,16 @@ export const useEditorStore = defineStore("editor", () => {
 
     if (pageSize !== undefined) rt.pageSize = pageSize;
     rt.currentPage = page;
+    if (rt.localDocuments) {
+      const documents = rt.localDocuments.slice((page - 1) * rt.pageSize, page * rt.pageSize);
+      rt.result = {
+        documents,
+        count: documents.length,
+        totalCount: rt.localDocuments.length,
+        executionTimeMs: rt.result?.executionTimeMs ?? 0,
+      };
+      return;
+    }
     rt.loading = true;
     rt.aborted = false;
     rt.currentQueryId = crypto.randomUUID();

@@ -1,4 +1,8 @@
-use serde::{Deserialize, Serialize};
+use crate::ai::agent::{AgentEvent, AgentOutcome, AgentRequest, AgentRuntime, UiToolReply};
+use crate::tools::ToolRegistry;
+use serde::Deserialize;
+use std::sync::Arc;
+use tauri::ipc::Channel;
 use tauri::State;
 
 use crate::ai::client::{self, AgentMessage, AiConfig, AiTurn, ChatMessage, ToolDef};
@@ -18,27 +22,11 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AiSettings {
-    pub provider: String,
-    pub api_key: String,
-    pub model: String,
-    pub base_url: Option<String>,
-    pub temperature: Option<f64>,
-}
+pub type AiSettings = AiConfig;
 
 #[tauri::command]
 pub async fn get_ai_settings(pool: State<'_, DbPool>) -> Result<Option<AiSettings>, AppError> {
-    let json = settings_repo::get_setting(&pool, "ai.config").await?;
-    match json {
-        Some(s) => {
-            let settings: AiSettings = serde_json::from_str(&s)
-                .map_err(|e| AppError::InvalidInput(format!("解析 AI 配置失败: {e}")))?;
-            Ok(Some(settings))
-        }
-        None => Ok(None),
-    }
+    crate::ai::settings::load(&pool).await
 }
 
 #[tauri::command]
@@ -46,9 +34,7 @@ pub async fn save_ai_settings(
     pool: State<'_, DbPool>,
     settings: AiSettings,
 ) -> Result<(), AppError> {
-    let json = serde_json::to_string(&settings)
-        .map_err(|e| AppError::InvalidInput(format!("序列化 AI 配置失败: {e}")))?;
-    settings_repo::set_setting(&pool, "ai.config", &json).await
+    crate::ai::settings::save(&pool, &settings).await
 }
 
 /// AI 规范 (Rules) —— 用户手写的一段 markdown/纯文本, 会被拼进每轮 system prompt.
@@ -58,10 +44,7 @@ fn rules_key(scope: &str) -> String {
 }
 
 #[tauri::command]
-pub async fn get_ai_rules(
-    pool: State<'_, DbPool>,
-    scope: String,
-) -> Result<String, AppError> {
+pub async fn get_ai_rules(pool: State<'_, DbPool>, scope: String) -> Result<String, AppError> {
     Ok(settings_repo::get_setting(&pool, &rules_key(&scope))
         .await?
         .unwrap_or_default())
@@ -77,18 +60,9 @@ pub async fn save_ai_rules(
 }
 
 async fn load_ai_config(pool: &DbPool) -> Result<AiConfig, AppError> {
-    let json = settings_repo::get_setting(pool, "ai.config")
+    crate::ai::settings::load(pool)
         .await?
-        .ok_or_else(|| AppError::InvalidInput("请先配置 AI 设置".into()))?;
-    let settings: AiSettings = serde_json::from_str(&json)
-        .map_err(|e| AppError::InvalidInput(format!("解析 AI 配置失败: {e}")))?;
-    Ok(AiConfig {
-        provider: settings.provider,
-        api_key: settings.api_key,
-        model: settings.model,
-        base_url: settings.base_url,
-        temperature: settings.temperature,
-    })
+        .ok_or_else(|| AppError::InvalidInput("请先配置 AI 设置".into()))
 }
 
 #[tauri::command]
@@ -100,8 +74,7 @@ pub async fn ai_chat(
     client::chat_completion(&config, &messages).await
 }
 
-/// Agent 一轮: 前端传完整对话历史 + 工具定义, 返回模型的文本回复 / 工具调用请求.
-/// agent 循环在前端跑 (UI 工具如改编辑器需要前端执行), 这里只做一次模型往返.
+/// Legacy one-turn API. The built-in assistant uses run_ai_agent for task lifecycle.
 #[tauri::command]
 pub async fn ai_agent_turn(
     pool: State<'_, DbPool>,
@@ -110,6 +83,42 @@ pub async fn ai_agent_turn(
 ) -> Result<AiTurn, AppError> {
     let config = load_ai_config(&pool).await?;
     client::chat_turn(&config, &messages, &tools).await
+}
+
+#[tauri::command]
+pub async fn run_ai_agent(
+    runtime: State<'_, AgentRuntime>,
+    registry: State<'_, Arc<ToolRegistry>>,
+    request: AgentRequest,
+    on_event: Channel<AgentEvent>,
+) -> Result<AgentOutcome, AppError> {
+    runtime
+        .run(
+            registry.inner().clone(),
+            request,
+            Arc::new(move |event| on_event.send(event).is_ok()),
+        )
+        .await
+}
+#[tauri::command]
+pub fn cancel_ai_agent(runtime: State<'_, AgentRuntime>, run_id: String) {
+    runtime.cancel(&run_id);
+}
+#[tauri::command]
+pub fn reply_ai_tool(runtime: State<'_, AgentRuntime>, reply: UiToolReply) -> Result<(), AppError> {
+    runtime.submit(reply)
+}
+#[tauri::command]
+pub async fn list_ai_models(
+    settings: AiSettings,
+) -> Result<Vec<crate::ai::providers::ModelInfo>, AppError> {
+    crate::ai::providers::list_models(&settings).await
+}
+#[tauri::command]
+pub async fn test_ai_settings(
+    settings: AiSettings,
+) -> Result<crate::ai::providers::CapabilityReport, AppError> {
+    crate::ai::providers::probe(&settings).await
 }
 
 #[tauri::command]
@@ -130,8 +139,14 @@ pub async fn nl2query(
     let system_prompt = prompt::nl2query_system_prompt(&schema_text);
 
     let messages = vec![
-        ChatMessage { role: "system".to_string(), content: system_prompt },
-        ChatMessage { role: "user".to_string(), content: natural_language },
+        ChatMessage {
+            role: "system".to_string(),
+            content: system_prompt,
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: natural_language,
+        },
     ];
 
     client::chat_completion(&config, &messages).await
@@ -139,14 +154,22 @@ pub async fn nl2query(
 
 #[tauri::command]
 pub async fn analyze_collection_schema(
-    mgr: State<'_, ConnectionManager>,
+    service: State<'_, crate::services::database::DatabaseService>,
     connection_id: String,
     database: String,
     collection: String,
     sample_size: Option<i64>,
 ) -> Result<SchemaInfo, AppError> {
-    let client = mgr.get_client(&connection_id).await?;
-    schema::analyze_schema(&client, &database, &collection, sample_size.unwrap_or(100)).await
+    service
+        .analyze_schema(
+            &crate::services::database::CollectionTarget {
+                connection_id,
+                database,
+                collection,
+            },
+            sample_size.unwrap_or(100),
+        )
+        .await
 }
 
 #[tauri::command]
@@ -164,7 +187,9 @@ pub async fn suggest_indexes(
     let schema_text = schema::schema_to_text(&schema_info);
 
     // 获取最近的慢查询
-    let profiler_coll = client.database(&database).collection::<mongodb::bson::Document>("system.profile");
+    let profiler_coll = client
+        .database(&database)
+        .collection::<mongodb::bson::Document>("system.profile");
     let mut cursor = profiler_coll
         .find(mongodb::bson::doc! { "ns": format!("{database}.{collection}") })
         .sort(mongodb::bson::doc! { "ts": -1 })
@@ -173,7 +198,10 @@ pub async fn suggest_indexes(
         .unwrap_or_else(|_| {
             // 如果 profiler 没开，返回空游标
             futures::executor::block_on(async {
-                profiler_coll.find(mongodb::bson::doc! { "_id": mongodb::bson::doc! { "$exists": false } }).await.unwrap()
+                profiler_coll
+                    .find(mongodb::bson::doc! { "_id": mongodb::bson::doc! { "$exists": false } })
+                    .await
+                    .unwrap()
             })
         });
 
@@ -193,8 +221,14 @@ pub async fn suggest_indexes(
 
     let system = prompt::index_suggestion_prompt(&schema_text, &slow_text);
     let messages = vec![
-        ChatMessage { role: "system".to_string(), content: system },
-        ChatMessage { role: "user".to_string(), content: format!("请为 {collection} 集合提供索引优化建议") },
+        ChatMessage {
+            role: "system".to_string(),
+            content: system,
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: format!("请为 {collection} 集合提供索引优化建议"),
+        },
     ];
 
     client::chat_completion(&config, &messages).await
@@ -253,12 +287,22 @@ pub async fn touch_ai_conversation(pool: State<'_, DbPool>, id: String) -> Resul
 }
 
 #[tauri::command]
-pub async fn delete_ai_conversation(pool: State<'_, DbPool>, id: String) -> Result<(), AppError> {
+pub async fn delete_ai_conversation(
+    pool: State<'_, DbPool>,
+    runtime: State<'_, crate::ai::agent::AgentRuntime>,
+    id: String,
+) -> Result<(), AppError> {
+    runtime.ensure_idle(&id)?;
     ai_repo::delete_conversation(&pool, &id).await
 }
 
 #[tauri::command]
-pub async fn clear_ai_conversation(pool: State<'_, DbPool>, id: String) -> Result<(), AppError> {
+pub async fn clear_ai_conversation(
+    pool: State<'_, DbPool>,
+    runtime: State<'_, crate::ai::agent::AgentRuntime>,
+    id: String,
+) -> Result<(), AppError> {
+    runtime.ensure_idle(&id)?;
     ai_repo::clear_conversation_messages(&pool, &id).await
 }
 

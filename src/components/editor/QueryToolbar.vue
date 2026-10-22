@@ -40,6 +40,7 @@ const emit = defineEmits<{
   stop: [];
   history: [];
   explain: [];
+  preflight: [];
   queryBuilder: [];
   aggBuilder: [];
   import: [];
@@ -142,6 +143,7 @@ function onDbSelect(name: string) {
         <template #icon><n-icon :size="15"><PlayIcon /></n-icon></template>
         Run
       </n-button>
+      <n-button size="small" :disabled="props.loading" @click="emit('preflight')">执行预估</n-button>
       <n-tooltip trigger="hover" :delay="400">
         <template #trigger>
           <n-button class="icon-btn" size="small" quaternary @click="emit('runAll')">

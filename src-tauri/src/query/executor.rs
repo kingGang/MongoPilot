@@ -1,6 +1,11 @@
 use mongodb::bson::{doc, Bson, Document};
-use mongodb::options::ReturnDocument;
+use mongodb::options::{
+    AggregateOptions, CountOptions, CreateCollectionOptions, DeleteOptions, DistinctOptions,
+    EstimatedDocumentCountOptions, FindOneOptions, InsertManyOptions, InsertOneOptions,
+    ReplaceOptions, ReturnDocument, UpdateModifications, UpdateOptions,
+};
 use mongodb::Client;
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::error::AppError;
@@ -36,6 +41,44 @@ pub struct PendingCount {
 pub struct Pagination {
     pub skip: u64,
     pub page_size: i64,
+}
+
+/// Classify with the same parsers used for execution. Unknown operations require
+/// approval, so new executor methods cannot silently inherit write permission.
+pub fn write_target(database: &str, query_text: &str) -> Result<Option<String>, AppError> {
+    let cleaned = strip_comments(query_text);
+    let query = cleaned.trim();
+    if query.starts_with("show ") { return Ok(None); }
+    let query = query.strip_prefix("db.").ok_or_else(|| AppError::InvalidInput("查询必须以 db. 开头".into()))?;
+    let (target, query) = if query.starts_with("getSiblingDB(") {
+        (string_arg(&extract_parens(query, "getSiblingDB")?)?, method_suffix(query, "getSiblingDB")?.trim_start_matches('.'))
+    } else { (database.to_string(), query) };
+    if ["getUser(", "getUsers(", "getRole(", "getRoles(", "getCollectionNames(", "getCollectionInfos("].iter().any(|m| query.starts_with(m)) {
+        return Ok(None);
+    }
+    // A dot inside a database-command string argument is not a collection separator.
+    if !query.starts_with("getCollection(") && query.find('(').is_some_and(|open|
+        query.find('.').is_none_or(|dot| open < dot)) {
+        return Ok(Some(target));
+    }
+    let rest = if query.starts_with("getCollection(") {
+        method_suffix(query, "getCollection")?.trim_start_matches('.')
+    } else { query.split_once('.').map(|(_, rest)| rest).unwrap_or(query) };
+    if rest.starts_with("aggregate(") {
+        let args = method_args(rest, "aggregate", 1, 2)?;
+        let pipeline = aggregate_pipeline_from_arg(&args[0])?;
+        fn writes(value: &Bson) -> bool {
+            match value {
+                Bson::Document(doc) => doc.contains_key("$out") || doc.contains_key("$merge") || doc.values().any(writes),
+                Bson::Array(items) => items.iter().any(writes),
+                _ => false,
+            }
+        }
+        return Ok(pipeline.into_iter().any(|doc| writes(&Bson::Document(doc))).then_some(target));
+    }
+    if ["find(", "findOne(", "count(", "countDocuments(", "estimatedDocumentCount(", "distinct(", "getIndexes(", "listIndexes("].iter().any(|m| rest.starts_with(m)) {
+        Ok(None)
+    } else { Ok(Some(target)) }
 }
 
 /// 执行简易 Shell 风格查询（支持分页）。
@@ -152,14 +195,10 @@ pub async fn execute_shell_query(
 
     // ---- db.getSiblingDB("otherDb").xxx() → 切换目标数据库 ----
     let (effective_db_name, query) = if query.starts_with("getSiblingDB(") {
-        let gc_end = query
-            .find(')')
-            .ok_or_else(|| AppError::InvalidInput("getSiblingDB() 括号不匹配".into()))?;
-        let inner = &query["getSiblingDB(".len()..gc_end];
-        let sibling = inner.trim().trim_matches(|c| c == '"' || c == '\'');
-        let after = &query[gc_end + 1..];
+        let sibling = string_arg(&extract_parens(query, "getSiblingDB")?)?;
+        let after = method_suffix(query, "getSiblingDB")?;
         let after = after.strip_prefix('.').unwrap_or(after);
-        (sibling.to_string(), after)
+        (sibling, after)
     } else {
         (database.to_string(), query)
     };
@@ -337,17 +376,74 @@ pub async fn execute_shell_query(
         });
     }
 
+    // db.createCollection("name") / db.dropCollection("name") —— 迁移脚本常用
+    if query.starts_with("createCollection(") || query.starts_with("dropCollection(") {
+        let dropping = query.starts_with("dropCollection(");
+        let method = if dropping {
+            "dropCollection"
+        } else {
+            "createCollection"
+        };
+        let args = method_args(query, method, 1, if dropping { 1 } else { 2 })?;
+        let name = string_arg(&args[0])?;
+        if name.is_empty() {
+            return Err(AppError::InvalidInput(format!("{method}() 缺少集合名")));
+        }
+        if dropping {
+            db.collection::<Document>(&name)
+                .drop()
+                .await
+                .map_err(AppError::Mongo)?;
+        } else {
+            let options: CreateCollectionOptions = method_options(&args, 1, method)?;
+            db.create_collection(&name)
+                .with_options(options)
+                .await
+                .map_err(AppError::Mongo)?;
+        }
+        let elapsed = start.elapsed().as_millis() as i64;
+        return Ok(QueryResult {
+            documents: vec![doc! { "ok": 1, "collection": name }],
+            count: 1,
+            total_count: 1,
+            execution_time_ms: elapsed,
+            pending_count: None,
+        });
+    }
+
     // db.getCollectionNames() / db.getCollectionInfos() —— 巡检脚本常用
     if query.starts_with("getCollectionNames(") || query.starts_with("getCollectionInfos(") {
         let infos = query.starts_with("getCollectionInfos(");
-        let names = db
-            .list_collection_names()
-            .await
-            .map_err(AppError::Mongo)?;
-        let documents: Vec<Document> = names
-            .into_iter()
-            .map(|n| if infos { doc! { "name": n, "type": "collection" } } else { doc! { "name": n } })
-            .collect();
+        let method = if infos {
+            "getCollectionInfos"
+        } else {
+            "getCollectionNames"
+        };
+        let args = method_args(query, method, 0, if infos { 1 } else { 0 })?;
+        let documents = if infos {
+            use futures::StreamExt;
+            let mut cursor = db
+                .list_collections()
+                .filter(optional_filter(args.first())?)
+                .await
+                .map_err(AppError::Mongo)?;
+            let mut documents = Vec::new();
+            while let Some(info) = cursor.next().await {
+                let info = info.map_err(AppError::Mongo)?;
+                documents.push(
+                    mongodb::bson::to_document(&info)
+                        .map_err(|e| AppError::InvalidInput(e.to_string()))?,
+                );
+            }
+            documents
+        } else {
+            db.list_collection_names()
+                .await
+                .map_err(AppError::Mongo)?
+                .into_iter()
+                .map(|name| doc! { "name": name })
+                .collect()
+        };
         let count = documents.len() as i64;
         let elapsed = start.elapsed().as_millis() as i64;
         return Ok(QueryResult {
@@ -361,15 +457,10 @@ pub async fn execute_shell_query(
 
     // 支持 db.getCollection("name.with.dots").method() 和 db.collName.method()
     let (collection_name, rest) = if query.starts_with("getCollection(") {
-        // db.getCollection("system.version").find({})
-        let gc_end = query
-            .find(')')
-            .ok_or_else(|| AppError::InvalidInput("getCollection() 括号不匹配".into()))?;
-        let inner = &query["getCollection(".len()..gc_end];
-        let name = inner.trim().trim_matches(|c| c == '"' || c == '\'');
-        let after = &query[gc_end + 1..];
+        let name = string_arg(&extract_parens(query, "getCollection")?)?;
+        let after = method_suffix(query, "getCollection")?;
         let after = after.strip_prefix('.').unwrap_or(after);
-        (name.to_string(), after)
+        (name, after)
     } else {
         let dot_pos = query.find('.').ok_or_else(|| {
             AppError::InvalidInput("格式错误，需要 db.collection.method(...)".into())
@@ -383,6 +474,24 @@ pub async fn execute_shell_query(
         execute_find(&collection, rest, pagination).await?
     } else if rest.starts_with("countDocuments(") {
         execute_count(&collection, rest).await?
+    } else if rest.starts_with("count(") {
+        execute_count(&collection, &rest.replacen("count(", "countDocuments(", 1)).await?
+    } else if rest.starts_with("estimatedDocumentCount(") {
+        let args = method_args(rest, "estimatedDocumentCount", 0, 1)?;
+        let options: EstimatedDocumentCountOptions =
+            method_options(&args, 0, "estimatedDocumentCount")?;
+        let count = collection
+            .estimated_document_count()
+            .with_options(options)
+            .await
+            .map_err(AppError::Mongo)? as i64;
+        QueryResult {
+            documents: vec![doc! { "count": count }],
+            count,
+            total_count: count,
+            execution_time_ms: 0,
+            pending_count: None,
+        }
     } else if rest.starts_with("aggregate(") {
         execute_aggregate(&collection, rest, pagination).await?
     } else if rest.starts_with("findOne(") {
@@ -433,24 +542,19 @@ async fn execute_find(
     rest: &str,
     pagination: Option<Pagination>,
 ) -> Result<QueryResult, AppError> {
-    let args_str = extract_parens(rest, "find")?;
-    // find 接受 (filter) 或 (filter, projection); 用顶层逗号拆分.
-    let (filter_str, inline_proj_str) = match split_two_args(&args_str) {
-        Ok((f, p)) => (f, Some(p)),
-        Err(_) => (args_str.clone(), None),
-    };
-    let filter: Document = if filter_str.trim().is_empty() {
-        doc! {}
-    } else {
-        parse_json_arg(&filter_str)?
-    };
+    let args = method_args(rest, "find", 0, 2)?;
+    let filter = optional_filter(args.first())?;
+    let inline_proj_str = args.get(1).filter(|arg| !is_absent_arg(arg)).cloned();
 
     // 解析链式调用：.projection({}) .sort({}) .limit(N) .skip(N)
-    let after_find = &rest[rest.find(')').unwrap_or(rest.len()) + 1..];
+    let after_find = method_suffix(rest, "find")?;
     let chained_projection = parse_chained_arg(after_find, ".projection(");
     let sort = parse_chained_arg(after_find, ".sort(");
-    let user_limit = parse_chained_limit(after_find);
-    let user_skip = parse_chained_skip(after_find);
+    let user_limit = normalized_limit(chain_integer(after_find, ".limit(")?)?;
+    let user_skip = chain_integer(after_find, ".skip(")?;
+    if user_skip.is_some_and(|skip| skip < 0) {
+        return Err(AppError::InvalidInput("skip 必须大于等于 0".into()));
+    }
 
     // projection 优先级: 链式 .projection() > 内联第 2 参 (mongosh 行为)
     let proj_to_use = chained_projection.or(inline_proj_str);
@@ -515,17 +619,17 @@ async fn execute_find(
         find = find.skip(base_skip + pg.skip);
 
         // limit = 每页大小，但不超过用户 limit 剩余量
-        let page_limit = if let Some(ul) = user_limit {
-            let already_skipped = pg.skip as i64;
-            let remaining = ul - already_skipped;
-            if remaining <= 0 {
-                0
-            } else {
-                std::cmp::min(pg.page_size, remaining)
-            }
-        } else {
-            pg.page_size
-        };
+        let page_limit = find_page_limit(user_limit, pg)?;
+        // MongoDB 的 limit(0) 表示无限制, 不能用它表示已经翻过最后一页。
+        if page_limit == 0 {
+            return Ok(QueryResult {
+                documents: vec![],
+                count: 0,
+                total_count: effective_total,
+                execution_time_ms: 0,
+                pending_count,
+            });
+        }
         find = find.limit(page_limit);
     } else {
         // 无分页参数：兼容旧行为，用用户原始 skip/limit
@@ -560,14 +664,17 @@ async fn execute_find_one(
     collection: &mongodb::Collection<Document>,
     rest: &str,
 ) -> Result<QueryResult, AppError> {
-    let arg_str = extract_parens(rest, "findOne")?;
-    let filter: Document = if arg_str.is_empty() {
-        doc! {}
-    } else {
-        parse_json_arg(&arg_str)?
-    };
-
-    let result = collection.find_one(filter).await.map_err(AppError::Mongo)?;
+    let args = method_args(rest, "findOne", 0, 3)?;
+    let filter = optional_filter(args.first())?;
+    let mut options: FindOneOptions = method_options(&args, 2, "findOne")?;
+    if let Some(projection) = args.get(1).filter(|arg| !is_absent_arg(arg)) {
+        options.projection = Some(parse_json_arg(projection)?);
+    }
+    let result = collection
+        .find_one(filter)
+        .with_options(options)
+        .await
+        .map_err(AppError::Mongo)?;
 
     match result {
         Some(doc) => Ok(QueryResult {
@@ -591,15 +698,13 @@ async fn execute_count(
     collection: &mongodb::Collection<Document>,
     rest: &str,
 ) -> Result<QueryResult, AppError> {
-    let arg_str = extract_parens(rest, "countDocuments")?;
-    let filter: Document = if arg_str.is_empty() {
-        doc! {}
-    } else {
-        parse_json_arg(&arg_str)?
-    };
+    let args = method_args(rest, "countDocuments", 0, 2)?;
+    let filter = optional_filter(args.first())?;
+    let options: CountOptions = method_options(&args, 1, "countDocuments")?;
 
     let count = collection
         .count_documents(filter)
+        .with_options(options)
         .await
         .map_err(AppError::Mongo)? as i64;
 
@@ -618,35 +723,28 @@ async fn execute_aggregate(
     rest: &str,
     pagination: Option<Pagination>,
 ) -> Result<QueryResult, AppError> {
-    let arg_str = extract_parens(rest, "aggregate")?;
-    let mut pipeline = aggregate_pipeline_from_arg(&arg_str)?;
-
-    // 先用不带 skip/limit 的 pipeline 计算总数
-    let mut count_pipeline = pipeline.clone();
-    count_pipeline.push(doc! { "$count": "total" });
-    let mut count_cursor = collection
-        .aggregate(count_pipeline)
-        .await
-        .map_err(AppError::Mongo)?;
+    let args = method_args(rest, "aggregate", 1, 2)?;
+    let pipeline = aggregate_pipeline_from_arg(&args[0])?;
+    let options: AggregateOptions = method_options(&args, 1, "aggregate")?;
+    let (pipeline, count_pipeline) = aggregate_pipelines(pipeline, pagination)?;
     use futures::StreamExt;
-    let total_count = if let Some(Ok(doc)) = count_cursor.next().await {
-        doc.get_i64("total")
-            .or(doc.get_i32("total").map(|v| v as i64))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-
-    // 分页：在 pipeline 末尾追加 $skip 和 $limit
-    if let Some(pg) = pagination {
-        if pg.skip > 0 {
-            pipeline.push(doc! { "$skip": pg.skip as i64 });
+    let total_count = if let Some(count_pipeline) = count_pipeline {
+        let mut cursor = collection
+            .aggregate(count_pipeline)
+            .with_options(options.clone())
+            .await
+            .map_err(AppError::Mongo)?;
+        match cursor.next().await.transpose().map_err(AppError::Mongo)? {
+            Some(doc) => Some(bson_as_i64(doc.get("total").unwrap_or(&Bson::Null)).unwrap_or(0)),
+            None => Some(0),
         }
-        pipeline.push(doc! { "$limit": pg.page_size });
-    }
+    } else {
+        None
+    };
 
     let mut cursor = collection
         .aggregate(pipeline)
+        .with_options(options)
         .await
         .map_err(AppError::Mongo)?;
 
@@ -660,7 +758,7 @@ async fn execute_aggregate(
     Ok(QueryResult {
         documents: docs,
         count,
-        total_count,
+        total_count: total_count.unwrap_or(count),
         execution_time_ms: 0,
         pending_count: None,
     })
@@ -683,7 +781,11 @@ async fn execute_get_indexes(
         .get_document("cursor")
         .ok()
         .and_then(|c| c.get_array("firstBatch").ok())
-        .map(|arr| arr.iter().filter_map(|b| b.as_document().cloned()).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|b| b.as_document().cloned())
+                .collect()
+        })
         .unwrap_or_default();
     let count = documents.len() as i64;
     Ok(QueryResult {
@@ -699,18 +801,14 @@ async fn execute_distinct(
     collection: &mongodb::Collection<Document>,
     rest: &str,
 ) -> Result<QueryResult, AppError> {
-    let arg_str = extract_parens(rest, "distinct")?;
-    // distinct("fieldName", filter?)
-    let parts: Vec<&str> = arg_str.splitn(2, ',').collect();
-    let field = parts[0].trim().trim_matches(|c| c == '"' || c == '\'');
-    let filter: Document = if parts.len() > 1 {
-        parse_json_arg(parts[1].trim())?
-    } else {
-        doc! {}
-    };
+    let args = method_args(rest, "distinct", 1, 3)?;
+    let field = string_arg(&args[0])?;
+    let filter = optional_filter(args.get(1))?;
+    let options: DistinctOptions = method_options(&args, 2, "distinct")?;
 
     let values = collection
         .distinct(field, filter)
+        .with_options(options)
         .await
         .map_err(AppError::Mongo)?;
     let docs: Vec<Document> = values
@@ -736,10 +834,12 @@ async fn execute_insert_one(
     collection: &mongodb::Collection<Document>,
     rest: &str,
 ) -> Result<QueryResult, AppError> {
-    let arg_str = extract_parens(rest, "insertOne")?;
-    let doc_to_insert: Document = parse_json_arg(&arg_str)?;
+    let args = method_args(rest, "insertOne", 1, 2)?;
+    let doc_to_insert = parse_json_arg(&args[0])?;
+    let options: InsertOneOptions = method_options(&args, 1, "insertOne")?;
     let result = collection
         .insert_one(doc_to_insert)
+        .with_options(options)
         .await
         .map_err(AppError::Mongo)?;
     let id = result.inserted_id;
@@ -757,16 +857,13 @@ async fn execute_insert_many(
     collection: &mongodb::Collection<Document>,
     rest: &str,
 ) -> Result<QueryResult, AppError> {
-    let arg_str = extract_parens(rest, "insertMany")?;
-    let no_comments = strip_comments(&arg_str);
-    let converted = convert_shell_types(&no_comments);
-    let relaxed = relax_json(&converted);
-    let cleaned = strip_trailing_commas(&relaxed);
-    let docs: Vec<Document> = serde_json::from_str(&cleaned)
-        .map_err(|e| AppError::InvalidInput(format!("无法解析文档数组: {e}")))?;
+    let args = method_args(rest, "insertMany", 1, 2)?;
+    let docs = aggregate_pipeline_from_arg(&args[0])?;
+    let options: InsertManyOptions = method_options(&args, 1, "insertMany")?;
     let count = docs.len() as i64;
     let result = collection
         .insert_many(docs)
+        .with_options(options)
         .await
         .map_err(AppError::Mongo)?;
     let ids: Vec<mongodb::bson::Bson> = result.inserted_ids.values().cloned().collect();
@@ -782,30 +879,54 @@ async fn execute_insert_many(
 
 // ---- updateOne / updateMany ----
 
+fn parse_update_args(
+    rest: &str,
+    method: &str,
+) -> Result<(Document, UpdateModifications, UpdateOptions), AppError> {
+    let args = method_args(rest, method, 2, 3)?;
+    let filter = parse_json_arg(&args[0])?;
+    let update = update_modifications(&args[1])?;
+    let options = method_options(&args, 2, method)?;
+    Ok((filter, update, options))
+}
+
+fn update_modifications(arg: &str) -> Result<UpdateModifications, AppError> {
+    if arg.trim_start().starts_with('[') {
+        Ok(UpdateModifications::Pipeline(aggregate_pipeline_from_arg(
+            arg,
+        )?))
+    } else {
+        Ok(UpdateModifications::Document(parse_json_arg(arg)?))
+    }
+}
+
 async fn execute_update(
     collection: &mongodb::Collection<Document>,
     rest: &str,
     method: &str,
     many: bool,
 ) -> Result<QueryResult, AppError> {
-    let arg_str = extract_parens(rest, method)?;
-    // 需要拆分两个参数: filter, update
-    let (filter_str, update_str) = split_two_args(&arg_str)?;
-    let filter: Document = parse_json_arg(&filter_str)?;
-    let update: Document = parse_json_arg(&update_str)?;
+    let (filter, update, options) = parse_update_args(rest, method)?;
 
-    let result_doc = if many {
-        let r = collection
+    let r = if many {
+        collection
             .update_many(filter, update)
+            .with_options(options)
             .await
-            .map_err(AppError::Mongo)?;
-        doc! { "acknowledged": true, "matchedCount": r.matched_count as i64, "modifiedCount": r.modified_count as i64 }
+            .map_err(AppError::Mongo)?
     } else {
-        let r = collection
+        collection
             .update_one(filter, update)
+            .with_options(options)
             .await
-            .map_err(AppError::Mongo)?;
-        doc! { "acknowledged": true, "matchedCount": r.matched_count as i64, "modifiedCount": r.modified_count as i64 }
+            .map_err(AppError::Mongo)?
+    };
+    let result_doc = doc! {
+        "acknowledged": true,
+        "matchedCount": r.matched_count as i64,
+        "modifiedCount": r.modified_count as i64,
+        "upsertedCount": i64::from(r.upserted_id.is_some()),
+        "upsertedId": r.upserted_id.unwrap_or(Bson::Null),
     };
     Ok(QueryResult {
         documents: vec![result_doc],
@@ -824,18 +945,21 @@ async fn execute_delete(
     method: &str,
     many: bool,
 ) -> Result<QueryResult, AppError> {
-    let arg_str = extract_parens(rest, method)?;
-    let filter: Document = parse_json_arg(&arg_str)?;
+    let args = method_args(rest, method, 1, 2)?;
+    let filter = parse_json_arg(&args[0])?;
+    let options: DeleteOptions = method_options(&args, 1, method)?;
 
     let deleted = if many {
         collection
             .delete_many(filter)
+            .with_options(options)
             .await
             .map_err(AppError::Mongo)?
             .deleted_count
     } else {
         collection
             .delete_one(filter)
+            .with_options(options)
             .await
             .map_err(AppError::Mongo)?
             .deleted_count
@@ -856,15 +980,22 @@ async fn execute_replace_one(
     collection: &mongodb::Collection<Document>,
     rest: &str,
 ) -> Result<QueryResult, AppError> {
-    let arg_str = extract_parens(rest, "replaceOne")?;
-    let (filter_str, replacement_str) = split_two_args(&arg_str)?;
-    let filter: Document = parse_json_arg(&filter_str)?;
-    let replacement: Document = parse_json_arg(&replacement_str)?;
+    let args = method_args(rest, "replaceOne", 2, 3)?;
+    let filter = parse_json_arg(&args[0])?;
+    let replacement = parse_json_arg(&args[1])?;
+    let options: ReplaceOptions = method_options(&args, 2, "replaceOne")?;
     let r = collection
         .replace_one(filter, replacement)
+        .with_options(options)
         .await
         .map_err(AppError::Mongo)?;
-    let result_doc = doc! { "acknowledged": true, "matchedCount": r.matched_count as i64, "modifiedCount": r.modified_count as i64 };
+    let result_doc = doc! {
+        "acknowledged": true,
+        "matchedCount": r.matched_count as i64,
+        "modifiedCount": r.modified_count as i64,
+        "upsertedCount": i64::from(r.upserted_id.is_some()),
+        "upsertedId": r.upserted_id.unwrap_or(Bson::Null),
+    };
     Ok(QueryResult {
         documents: vec![result_doc],
         count: 1,
@@ -926,7 +1057,7 @@ async fn execute_find_one_and_modify(
         )));
     }
     let filter: Document = parse_json_arg(&args[0])?;
-    let doc2: Document = parse_json_arg(&args[1])?;
+    let doc2 = &args[1];
     let opts: Document = match args.get(2) {
         Some(s) if !s.is_empty() => parse_json_arg(s)?,
         _ => doc! {},
@@ -938,7 +1069,7 @@ async fn execute_find_one_and_modify(
     let projection = opts.get_document("projection").ok().cloned();
 
     let result: Option<Document> = if replace {
-        let mut a = collection.find_one_and_replace(filter, doc2);
+        let mut a = collection.find_one_and_replace(filter, parse_json_arg(doc2)?);
         if let Some(u) = upsert {
             a = a.upsert(u);
         }
@@ -949,11 +1080,15 @@ async fn execute_find_one_and_modify(
             a = a.projection(p);
         }
         if let Some(after) = return_after {
-            a = a.return_document(if after { ReturnDocument::After } else { ReturnDocument::Before });
+            a = a.return_document(if after {
+                ReturnDocument::After
+            } else {
+                ReturnDocument::Before
+            });
         }
         a.await.map_err(AppError::Mongo)?
     } else {
-        let mut a = collection.find_one_and_update(filter, doc2);
+        let mut a = collection.find_one_and_update(filter, update_modifications(doc2)?);
         if let Some(u) = upsert {
             a = a.upsert(u);
         }
@@ -964,7 +1099,11 @@ async fn execute_find_one_and_modify(
             a = a.projection(p);
         }
         if let Some(after) = return_after {
-            a = a.return_document(if after { ReturnDocument::After } else { ReturnDocument::Before });
+            a = a.return_document(if after {
+                ReturnDocument::After
+            } else {
+                ReturnDocument::Before
+            });
         }
         a.await.map_err(AppError::Mongo)?
     };
@@ -1016,7 +1155,8 @@ async fn execute_bulk_write(
         .unwrap_or_default();
 
     // 复用 insertMany 那套 shell -> JSON 清洗, 把 [ {...}, {...} ] 解析成 Vec<Document>
-    let cleaned = strip_trailing_commas(&relax_json(&convert_shell_types(&strip_comments(&ops_str))));
+    let cleaned =
+        strip_trailing_commas(&relax_json(&convert_shell_types(&strip_comments(&ops_str))));
     let ops: Vec<Document> = serde_json::from_str(&cleaned)
         .map_err(|e| AppError::InvalidInput(format!("bulkWrite 操作数组解析失败: {e}")))?;
     if ops.is_empty() {
@@ -1040,15 +1180,26 @@ async fn execute_bulk_write(
             let d = need_doc(spec, "document", idx)?;
             collection.insert_one(d).await.map_err(AppError::Mongo)?;
             inserted += 1;
-        } else if let Ok(spec) = op.get_document("updateOne").or_else(|_| op.get_document("updateMany")) {
+        } else if let Ok(spec) = op
+            .get_document("updateOne")
+            .or_else(|_| op.get_document("updateMany"))
+        {
             let many = op.get_document("updateMany").is_ok();
             let filter = need_doc(spec, "filter", idx)?;
             let update = need_doc(spec, "update", idx)?;
             let upsert = spec.get_bool("upsert").unwrap_or(false);
             let r = if many {
-                collection.update_many(filter, update).upsert(upsert).await.map_err(AppError::Mongo)?
+                collection
+                    .update_many(filter, update)
+                    .upsert(upsert)
+                    .await
+                    .map_err(AppError::Mongo)?
             } else {
-                collection.update_one(filter, update).upsert(upsert).await.map_err(AppError::Mongo)?
+                collection
+                    .update_one(filter, update)
+                    .upsert(upsert)
+                    .await
+                    .map_err(AppError::Mongo)?
             };
             matched += r.matched_count as i64;
             modified += r.modified_count as i64;
@@ -1059,19 +1210,32 @@ async fn execute_bulk_write(
             let filter = need_doc(spec, "filter", idx)?;
             let replacement = need_doc(spec, "replacement", idx)?;
             let upsert = spec.get_bool("upsert").unwrap_or(false);
-            let r = collection.replace_one(filter, replacement).upsert(upsert).await.map_err(AppError::Mongo)?;
+            let r = collection
+                .replace_one(filter, replacement)
+                .upsert(upsert)
+                .await
+                .map_err(AppError::Mongo)?;
             matched += r.matched_count as i64;
             modified += r.modified_count as i64;
             if r.upserted_id.is_some() {
                 upserted += 1;
             }
-        } else if let Ok(spec) = op.get_document("deleteOne").or_else(|_| op.get_document("deleteMany")) {
+        } else if let Ok(spec) = op
+            .get_document("deleteOne")
+            .or_else(|_| op.get_document("deleteMany"))
+        {
             let many = op.get_document("deleteMany").is_ok();
             let filter = need_doc(spec, "filter", idx)?;
             let r = if many {
-                collection.delete_many(filter).await.map_err(AppError::Mongo)?
+                collection
+                    .delete_many(filter)
+                    .await
+                    .map_err(AppError::Mongo)?
             } else {
-                collection.delete_one(filter).await.map_err(AppError::Mongo)?
+                collection
+                    .delete_one(filter)
+                    .await
+                    .map_err(AppError::Mongo)?
             };
             deleted += r.deleted_count as i64;
         } else {
@@ -1280,7 +1444,13 @@ fn split_top_level_args(s: &str) -> Vec<String> {
             '{' | '[' | '(' => depth += 1,
             '}' | ']' | ')' => depth -= 1,
             ',' if depth == 0 => {
-                args.push(chars[start..i].iter().collect::<String>().trim().to_string());
+                args.push(
+                    chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .trim()
+                        .to_string(),
+                );
                 start = i + 1;
             }
             _ => {}
@@ -1291,10 +1461,76 @@ fn split_top_level_args(s: &str) -> Vec<String> {
     args
 }
 
+fn is_absent_arg(s: &str) -> bool {
+    matches!(s.trim(), "" | "null" | "undefined")
+}
+
+fn method_args(rest: &str, method: &str, min: usize, max: usize) -> Result<Vec<String>, AppError> {
+    let mut args = split_top_level_args(&strip_comments(&extract_parens(rest, method)?));
+    if args.last().is_some_and(|arg| arg.is_empty()) {
+        args.pop();
+    }
+    if args.len() < min || args.len() > max || args.iter().any(|arg| arg.is_empty()) {
+        return Err(AppError::InvalidInput(format!(
+            "{method} 参数个数无效 (需要 {min}..={max} 个参数)"
+        )));
+    }
+    Ok(args)
+}
+
+fn method_options<T: DeserializeOwned + Default>(
+    args: &[String],
+    index: usize,
+    method: &str,
+) -> Result<T, AppError> {
+    match args.get(index).filter(|arg| !is_absent_arg(arg)) {
+        Some(arg) => {
+            let mut options = parse_json_arg(arg)?;
+            // FindOneOptions 的 serde 字段是 maxTime, shell 使用 maxTimeMS。
+            if method == "findOne" {
+                if let Some(max_time) = options.remove("maxTimeMS") {
+                    options.insert("maxTime", max_time);
+                }
+            }
+            mongodb::bson::from_document(options)
+                .map_err(|e| AppError::InvalidInput(format!("{method} options 无效: {e}")))
+        }
+        None => Ok(T::default()),
+    }
+}
+
+fn optional_filter(arg: Option<&String>) -> Result<Document, AppError> {
+    match arg.filter(|arg| !is_absent_arg(arg)) {
+        Some(arg) => parse_json_arg(arg),
+        None => Ok(doc! {}),
+    }
+}
+
+fn string_arg(arg: &str) -> Result<String, AppError> {
+    parse_json_arg(&format!("{{value:{arg}}}"))?
+        .get_str("value")
+        .map(str::to_string)
+        .map_err(|_| AppError::InvalidInput("参数必须是字符串".into()))
+}
+
 /// 从链式调用中提取指定方法的参数
 pub fn parse_chained_arg(chain: &str, method: &str) -> Option<String> {
-    let start = chain.find(method)?;
-    let after: Vec<char> = chain[start + method.len()..].chars().collect();
+    let chars: Vec<char> = chain.chars().collect();
+    let needle: Vec<char> = method.chars().collect();
+    let mut start = 0;
+    while start < chars.len() {
+        if matches!(chars[start], '"' | '\'' | '`') {
+            start = skip_string_literal(&chars, start);
+        } else if chars[start..].starts_with(&needle) {
+            break;
+        } else {
+            start += 1;
+        }
+    }
+    if start == chars.len() {
+        return None;
+    }
+    let after = &chars[start + needle.len()..];
     let mut depth = 1;
     let mut i = 0;
     while i < after.len() {
@@ -1323,12 +1559,6 @@ pub fn parse_chained_arg(chain: &str, method: &str) -> Option<String> {
 /// 从链式调用中提取 .limit(N)
 fn parse_chained_limit(chain: &str) -> Option<i64> {
     let arg = parse_chained_arg(chain, ".limit(")?;
-    arg.trim().parse::<i64>().ok()
-}
-
-/// 从链式调用中提取 .skip(N)
-fn parse_chained_skip(chain: &str) -> Option<i64> {
-    let arg = parse_chained_arg(chain, ".skip(")?;
     arg.trim().parse::<i64>().ok()
 }
 
@@ -1362,6 +1592,99 @@ pub fn extract_parens(rest: &str, method: &str) -> Result<String, AppError> {
     }
 
     Err(AppError::InvalidInput("括号不匹配".into()))
+}
+
+/// 返回方法右括号后的链式调用, 字符串内的括号不参与计数。
+fn method_suffix<'a>(rest: &'a str, method: &str) -> Result<&'a str, AppError> {
+    let prefix = format!("{method}(");
+    let inner = rest
+        .strip_prefix(&prefix)
+        .ok_or_else(|| AppError::InvalidInput(format!("预期 {method}(...)")))?;
+    let mut depth = 1;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in inner.char_indices() {
+        if let Some(current) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == current {
+                quote = None;
+            }
+        } else {
+            match ch {
+                '\'' | '"' | '`' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(&inner[index + 1..]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(AppError::InvalidInput("括号不匹配".into()))
+}
+
+fn pipeline_writes(pipeline: &[Document]) -> bool {
+    pipeline
+        .iter()
+        .any(|stage| stage.contains_key("$out") || stage.contains_key("$merge"))
+}
+
+fn aggregate_pipelines(
+    mut pipeline: Vec<Document>,
+    pagination: Option<Pagination>,
+) -> Result<(Vec<Document>, Option<Vec<Document>>), AppError> {
+    // $out/$merge 必须位于末尾, 并且只能执行一次。
+    if pipeline_writes(&pipeline) || pagination.is_none() {
+        return Ok((pipeline, None));
+    }
+    let pg = pagination.unwrap();
+    if pg.page_size <= 0 {
+        return Err(AppError::InvalidInput("每页条数必须大于 0".into()));
+    }
+    let mut count_pipeline = pipeline.clone();
+    count_pipeline.push(doc! { "$count": "total" });
+    if pg.skip > 0 {
+        pipeline.push(doc! { "$skip": pg.skip as i64 });
+    }
+    pipeline.push(doc! { "$limit": pg.page_size });
+    Ok((pipeline, Some(count_pipeline)))
+}
+
+fn chain_integer(chain: &str, method: &str) -> Result<Option<i64>, AppError> {
+    parse_chained_arg(chain, method)
+        .map(|arg| {
+            arg.parse::<i64>()
+                .map_err(|_| AppError::InvalidInput(format!("{method} 参数必须是整数")))
+        })
+        .transpose()
+}
+
+fn normalized_limit(limit: Option<i64>) -> Result<Option<i64>, AppError> {
+    limit
+        .filter(|limit| *limit != 0)
+        .map(|limit| {
+            limit
+                .checked_abs()
+                .ok_or_else(|| AppError::InvalidInput("limit 超出有效范围".into()))
+        })
+        .transpose()
+}
+
+fn find_page_limit(limit: Option<i64>, pg: Pagination) -> Result<i64, AppError> {
+    if pg.page_size <= 0 {
+        return Err(AppError::InvalidInput("每页条数必须大于 0".into()));
+    }
+    let skip = i64::try_from(pg.skip)
+        .map_err(|_| AppError::InvalidInput("分页偏移量超出有效范围".into()))?;
+    Ok(limit.map_or(pg.page_size, |limit| {
+        (limit - skip).max(0).min(pg.page_size)
+    }))
 }
 
 /// 把 `aggregate(...)` 括号内的原始字符串解析成 pipeline 文档数组.
@@ -1738,6 +2061,230 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_method_arguments_preserve_nested_values_and_trailing_comma() {
+        let args = method_args(
+            r#"replaceOne({_id:1}, {text:"a,b)", nested:{x:1}}, {upsert:true},)"#,
+            "replaceOne",
+            2,
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_json_arg(&args[1]).unwrap().get_str("text").unwrap(),
+            "a,b)"
+        );
+        let opts: ReplaceOptions = method_options(&args, 2, "replaceOne").unwrap();
+        assert_eq!(opts.upsert, Some(true));
+        let args = method_args(
+            "deleteMany({}, {hint:{kind:1}, collation:{locale:'en'}})",
+            "deleteMany",
+            1,
+            2,
+        )
+        .unwrap();
+        let opts: DeleteOptions = method_options(&args, 1, "deleteMany").unwrap();
+        assert!(opts.hint.is_some());
+        assert!(opts.collation.is_some());
+        assert!(method_args("deleteMany({}, {}, {})", "deleteMany", 1, 2).is_err());
+    }
+
+    #[test]
+    fn find_one_projection_and_options_are_separate() {
+        let args = method_args(
+            "findOne({name:'a,b'}, {name:1}, {sort:{_id:-1}, maxTimeMS:500})",
+            "findOne",
+            0,
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            optional_filter(args.first()).unwrap(),
+            doc! { "name": "a,b" }
+        );
+        assert_eq!(parse_json_arg(&args[1]).unwrap(), doc! { "name": 1 });
+        let opts: FindOneOptions = method_options(&args, 2, "findOne").unwrap();
+        assert_eq!(opts.sort, Some(doc! { "_id": -1_i64 }));
+        assert_eq!(opts.max_time, Some(std::time::Duration::from_millis(500)));
+        assert!(method_args("findOne({}, {a:1}, {})", "findOne", 0, 3).is_ok());
+    }
+
+    #[test]
+    fn count_aggregate_insert_and_create_options_are_not_part_of_payload() {
+        let args = method_args(
+            "countDocuments({}, {limit:2, skip:1})",
+            "countDocuments",
+            0,
+            2,
+        )
+        .unwrap();
+        let opts: CountOptions = method_options(&args, 1, "countDocuments").unwrap();
+        assert_eq!(opts.limit, Some(2));
+        assert_eq!(opts.skip, Some(1));
+        let args = method_args(
+            "aggregate([{$match:{x:1}}], {allowDiskUse:true})",
+            "aggregate",
+            1,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            aggregate_pipeline_from_arg(&args[0]).unwrap(),
+            vec![doc! { "$match": { "x": 1 } }]
+        );
+        let opts: AggregateOptions = method_options(&args, 1, "aggregate").unwrap();
+        assert_eq!(opts.allow_disk_use, Some(true));
+        let args = method_args("insertMany([{x:1}], {ordered:false})", "insertMany", 1, 2).unwrap();
+        let opts: InsertManyOptions = method_options(&args, 1, "insertMany").unwrap();
+        assert_eq!(opts.ordered, Some(false));
+        let args = method_args(
+            "createCollection('a,b)', {capped:true, size:1024})",
+            "createCollection",
+            1,
+            2,
+        )
+        .unwrap();
+        assert_eq!(string_arg(&args[0]).unwrap(), "a,b)");
+        let opts: CreateCollectionOptions = method_options(&args, 1, "createCollection").unwrap();
+        assert_eq!(opts.capped, Some(true));
+        assert_eq!(opts.size, Some(1024));
+    }
+
+    #[test]
+    fn write_aggregations_have_one_unmodified_execution_pipeline() {
+        for stage in [
+            doc! { "$out": "archive" },
+            doc! { "$merge": { "into": "archive" } },
+        ] {
+            let input = vec![doc! { "$match": { "active": true } }, stage];
+            let (execution, count) = aggregate_pipelines(
+                input.clone(),
+                Some(Pagination {
+                    skip: 50,
+                    page_size: 50,
+                }),
+            )
+            .unwrap();
+            assert_eq!(execution, input);
+            assert!(count.is_none());
+        }
+        let input = vec![doc! { "$project": { "v": { "$mergeObjects": ["$a", "$b"] } } }];
+        let (execution, count) = aggregate_pipelines(
+            input.clone(),
+            Some(Pagination {
+                skip: 5,
+                page_size: 10,
+            }),
+        )
+        .unwrap();
+        assert_eq!(execution.last().unwrap(), &doc! { "$limit": 10_i64 });
+        assert_eq!(count.unwrap().last().unwrap(), &doc! { "$count": "total" });
+        assert!(aggregate_pipelines(input, None).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn find_limit_zero_and_exhausted_pages_do_not_become_unbounded_queries() {
+        assert_eq!(normalized_limit(Some(0)).unwrap(), None);
+        assert_eq!(normalized_limit(Some(-5)).unwrap(), Some(5));
+        assert_eq!(
+            find_page_limit(
+                Some(5),
+                Pagination {
+                    skip: 5,
+                    page_size: 50
+                }
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            find_page_limit(
+                Some(5),
+                Pagination {
+                    skip: 3,
+                    page_size: 50
+                }
+            )
+            .unwrap(),
+            2
+        );
+        assert!(find_page_limit(
+            None,
+            Pagination {
+                skip: 0,
+                page_size: 0
+            }
+        )
+        .is_err());
+        assert!(chain_integer(".limit('bad')", ".limit(").is_err());
+    }
+
+    #[test]
+    fn collection_and_chain_parsing_ignore_parentheses_inside_strings() {
+        assert_eq!(
+            method_suffix(r#"getCollection("a)b").find({})"#, "getCollection").unwrap(),
+            ".find({})"
+        );
+        let suffix = method_suffix(r#"find({name:"a)b"}).limit(3)"#, "find").unwrap();
+        assert_eq!(chain_integer(suffix, ".limit(").unwrap(), Some(3));
+        assert_eq!(
+            chain_integer(r#".sort({note:".limit(500)"}).limit(3)"#, ".limit(").unwrap(),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn update_pipeline_preserves_expressions_and_options() {
+        let (_, update, opts) = parse_update_args(
+            r#"updateMany({}, [{$set:{n:{$add:["$n",1]}}}], {upsert:false})"#,
+            "updateMany",
+        )
+        .unwrap();
+        assert!(
+            matches!(update, UpdateModifications::Pipeline(pipeline) if pipeline == vec![doc! { "$set": { "n": { "$add": ["$n", 1] } } }])
+        );
+        assert_eq!(opts.upsert, Some(false));
+    }
+
+    #[test]
+    fn update_upsert_preserves_filter_update_and_options() {
+        let (filter, update, opts) = parse_update_args(
+            r#"updateOne({_id:"section_capacity"}, {$setOnInsert:{count:3}}, {upsert:true})"#,
+            "updateOne",
+        )
+        .unwrap();
+        assert_eq!(filter, doc! { "_id": "section_capacity" });
+        assert!(
+            matches!(update, UpdateModifications::Document(doc) if doc == doc! { "$setOnInsert": { "count": 3 } })
+        );
+        assert_eq!(opts.upsert, Some(true));
+    }
+
+    #[test]
+    fn update_options_support_two_args_and_driver_options() {
+        let (_, _, opts) =
+            parse_update_args("updateOne({}, {$set:{active:true}})", "updateOne").unwrap();
+        assert_eq!(opts.upsert, None);
+        let (_, _, opts) = parse_update_args(
+            r#"updateMany({}, {$set:{"items.$[item].active":true}}, /* options */ {upsert:false, arrayFilters:[{"item.kind":"a,b"}], hint:{kind:1}})"#,
+            "updateMany",
+        ).unwrap();
+        assert_eq!(opts.upsert, Some(false));
+        assert_eq!(opts.array_filters, Some(vec![doc! { "item.kind": "a,b" }]));
+        assert!(opts.hint.is_some());
+    }
+
+    #[test]
+    fn update_rejects_invalid_options_and_argument_count() {
+        for input in [
+            "updateOne({})",
+            "updateOne({}, {}, {}, {})",
+            "updateOne({}, {}, {upsert:'yes'})",
+        ] {
+            assert!(parse_update_args(input, "updateOne").is_err(), "{input}");
+        }
+    }
+
+    #[test]
     fn extract_parens_simple() {
         let result = extract_parens("find({})", "find").unwrap();
         assert_eq!(result, "{}");
@@ -1850,7 +2397,9 @@ mod tests {
     #[test]
     fn split_top_level_args_basic_and_nested() {
         // 三参: filter, update, options —— 嵌套花括号/字符串里的逗号不拆
-        let args = split_top_level_args(r#"{a:1}, {$set:{b:2, c:3}}, {upsert:true, returnDocument:"after"}"#);
+        let args = split_top_level_args(
+            r#"{a:1}, {$set:{b:2, c:3}}, {upsert:true, returnDocument:"after"}"#,
+        );
         assert_eq!(args.len(), 3);
         assert_eq!(args[0], "{a:1}");
         assert_eq!(args[1], "{$set:{b:2, c:3}}");
@@ -1862,16 +2411,26 @@ mod tests {
         assert_eq!(split_top_level_args("{a:1}"), vec!["{a:1}".to_string()]);
         assert!(split_top_level_args("   ").is_empty());
         // 操作数组作为单个参数不被内部逗号拆开
-        let args = split_top_level_args(r#"[{insertOne:{document:{x:1}}}, {deleteOne:{filter:{y:2}}}]"#);
+        let args =
+            split_top_level_args(r#"[{insertOne:{document:{x:1}}}, {deleteOne:{filter:{y:2}}}]"#);
         assert_eq!(args.len(), 1);
     }
 
     #[test]
     fn parse_return_after_both_forms() {
         use mongodb::bson::doc;
-        assert_eq!(parse_return_after(&doc! { "returnNewDocument": true }), Some(true));
-        assert_eq!(parse_return_after(&doc! { "returnDocument": "after" }), Some(true));
-        assert_eq!(parse_return_after(&doc! { "returnDocument": "before" }), Some(false));
+        assert_eq!(
+            parse_return_after(&doc! { "returnNewDocument": true }),
+            Some(true)
+        );
+        assert_eq!(
+            parse_return_after(&doc! { "returnDocument": "after" }),
+            Some(true)
+        );
+        assert_eq!(
+            parse_return_after(&doc! { "returnDocument": "before" }),
+            Some(false)
+        );
         assert_eq!(parse_return_after(&doc! { "upsert": true }), None);
     }
 
@@ -1919,7 +2478,10 @@ mod tests {
     #[test]
     fn convert_new_prefix_for_all_ctors() {
         for (src, expect) in [
-            (r#"{d: new ISODate("2024-01-01")}"#, r#"{"$date": "2024-01-01"}"#),
+            (
+                r#"{d: new ISODate("2024-01-01")}"#,
+                r#"{"$date": "2024-01-01"}"#,
+            ),
             (r#"{_id: new ObjectId("abc123")}"#, r#"{"$oid": "abc123"}"#),
             (r#"{n: new NumberLong("123")}"#, r#"{"$numberLong": "123"}"#),
         ] {
@@ -1942,7 +2504,10 @@ mod tests {
             assert!(result.contains(r#""$date""#), "{src} -> {result}");
             // 不能留下空日期, 否则 BSON 解析报错
             assert!(!result.contains(r#""$date": """#), "{src} -> {result}");
-            assert!(result.contains("T") && result.contains("Z"), "{src} -> {result}");
+            assert!(
+                result.contains("T") && result.contains("Z"),
+                "{src} -> {result}"
+            );
         }
 
         let oid = convert_shell_types(r#"{_id: ObjectId()}"#);
@@ -1976,9 +2541,10 @@ mod tests {
       updateAt: new ISODate()
     }
   }"#;
-        let cleaned = strip_trailing_commas(&relax_json(&convert_shell_types(&strip_comments(src))));
-        let doc: Document = serde_json::from_str(&cleaned)
-            .unwrap_or_else(|e| panic!("应能解析: {e}\n{cleaned}"));
+        let cleaned =
+            strip_trailing_commas(&relax_json(&convert_shell_types(&strip_comments(src))));
+        let doc: Document =
+            serde_json::from_str(&cleaned).unwrap_or_else(|e| panic!("应能解析: {e}\n{cleaned}"));
         let set = doc.get_document("$set").unwrap();
         assert_eq!(set.get_str("tokenInfo.owner").unwrap(), "cfx:aamzekx");
         assert!(set.get("updateAt").is_some());
