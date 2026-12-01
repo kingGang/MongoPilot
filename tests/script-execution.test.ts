@@ -25,9 +25,7 @@ function editor(script: string) {
 }
 
 function consoleOutput(tab: EditorTab) {
-  return tab.resultTabs
-    .find((t) => t.kind === "console")
-    ?.consoleLines?.filter((line) => !/^--- .* ---$/.test(line));
+  return tab.consoleEntries.flatMap((entry) => entry.lines);
 }
 
 const migration = `
@@ -279,7 +277,8 @@ print("0057: order export schema ready; no business data or historical task stat
       null,
       null,
     ]);
-    expect(tab.resultTabs.filter((t) => t.kind === "console")).toHaveLength(1);
+    expect(tab.resultTabs.filter((t) => t.kind === "console")).toHaveLength(0);
+    expect(tab.consoleEntries).toHaveLength(2);
     expect(consoleOutput(tab)).toEqual([
       "0056: page display and mall section schema ready; no sample content or business changes",
       "0056: page display and mall section schema ready; no sample content or business changes",

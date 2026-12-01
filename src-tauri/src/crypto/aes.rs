@@ -10,18 +10,23 @@ use crate::error::AppError;
 const NONCE_SIZE: usize = 12;
 
 /// 从口令派生 256 位密钥。
-fn derive_key(passphrase: &str) -> Key<Aes256Gcm> {
+fn derive_key(passphrase: &str) -> Result<Key<Aes256Gcm>, AppError> {
+    if passphrase.is_empty() {
+        return Err(AppError::Crypto(
+            "加密密钥为空，请检查 .encryption.key 文件".into(),
+        ));
+    }
     let mut key_bytes = [0u8; 32];
     let pass_bytes = passphrase.as_bytes();
     for (i, byte) in key_bytes.iter_mut().enumerate() {
         *byte = pass_bytes[i % pass_bytes.len()];
     }
-    Key::<Aes256Gcm>::from(key_bytes)
+    Ok(Key::<Aes256Gcm>::from(key_bytes))
 }
 
 /// 加密明文，返回 base64 编码的 "nonce + 密文"。
 pub fn encrypt(plaintext: &str, passphrase: &str) -> Result<String, AppError> {
-    let key = derive_key(passphrase);
+    let key = derive_key(passphrase)?;
     let cipher = Aes256Gcm::new(&key);
 
     let mut nonce_bytes = [0u8; NONCE_SIZE];
@@ -41,7 +46,7 @@ pub fn encrypt(plaintext: &str, passphrase: &str) -> Result<String, AppError> {
 
 /// 解密 base64 编码的 "nonce + 密文"，返回明文。
 pub fn decrypt(encoded: &str, passphrase: &str) -> Result<String, AppError> {
-    let key = derive_key(passphrase);
+    let key = derive_key(passphrase)?;
     let cipher = Aes256Gcm::new(&key);
 
     let combined = BASE64
@@ -106,5 +111,11 @@ mod tests {
     fn invalid_base64_fails() {
         let result = decrypt("not-valid-base64!!!", "any-key-01234567890123456789");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn empty_passphrase_returns_error() {
+        assert!(encrypt("secret", "").is_err());
+        assert!(decrypt("AAAA", "").is_err());
     }
 }

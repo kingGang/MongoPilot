@@ -147,15 +147,16 @@ pub async fn save_connection(
     mgr: State<'_, ConnectionManager>,
     config: ConnectionConfig,
 ) -> Result<(), AppError> {
-    // 同步内存中的只读状态
-    mgr.update_read_only(&config.id, config.read_only).await;
-
     let row = config_to_row(&config)?;
     match connection_repo::update_connection(&pool, &row).await {
-        Ok(()) => Ok(()),
-        Err(AppError::NotFound(_)) => connection_repo::insert_connection(&pool, &row).await,
-        Err(e) => Err(e),
+        Ok(()) => {}
+        Err(AppError::NotFound(_)) => connection_repo::insert_connection(&pool, &row).await?,
+        Err(e) => return Err(e),
     }
+
+    // 持久化成功后再同步内存中的只读状态，避免保存失败导致状态不一致
+    mgr.update_read_only(&config.id, config.read_only).await;
+    Ok(())
 }
 
 /// Delete a connection — disconnect first if active, then remove from DB.

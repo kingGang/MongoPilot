@@ -1,11 +1,22 @@
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ssh2::Session;
 use tokio::net::TcpListener;
 
 use crate::error::AppError;
+
+fn format_ssh_addr(ssh_host: &str, ssh_port: u16) -> String {
+    let host = ssh_host.trim();
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{ssh_port}")
+    } else {
+        format!("{host}:{ssh_port}")
+    }
+}
 
 /// SSH 隧道句柄
 pub struct SshTunnel {
@@ -29,11 +40,18 @@ impl SshTunnel {
             .map_err(|e| AppError::Connection(format!("绑定本地端口失败: {e}")))?;
         let local_port = listener.local_addr().unwrap().port();
 
-        // 先验证 SSH 连接是否能建立 (握手对瞬时 banner/socket 错误做有限重试)
-        let ssh_addr = format!("{ssh_host}:{ssh_port}");
-        let test_sess = connect_and_handshake(&ssh_addr)?;
-        authenticate(&test_sess, ssh_username, &ssh_auth)?;
-        drop(test_sess);
+        // 在阻塞线程池验证 SSH 握手与认证，避免阻塞 Tokio async worker
+        let ssh_addr = format_ssh_addr(ssh_host, ssh_port);
+        let verify_addr = ssh_addr.clone();
+        let verify_user = ssh_username.to_string();
+        let verify_auth = ssh_auth.clone();
+        tokio::task::spawn_blocking(move || {
+            let test_sess = connect_and_handshake(&verify_addr)?;
+            authenticate(&test_sess, &verify_user, &verify_auth)?;
+            Ok::<(), AppError>(())
+        })
+        .await
+        .map_err(|e| AppError::Connection(format!("SSH 初始化任务异常: {e}")))??;
 
         // 启动转发循环
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -54,11 +72,12 @@ impl SshTunnel {
                                 let username = username.clone();
                                 let auth = auth.clone();
                                 let rhost = rhost.clone();
+                                let fwd_shutdown = shutdown_rx.clone();
 
                                 // 每个连接在独立的阻塞线程处理（ssh2 是同步库）
                                 tokio::task::spawn_blocking(move || {
                                     if let Err(e) = handle_forward(
-                                        tcp, &ssh_addr, &username, &auth, &rhost, rport,
+                                        tcp, &ssh_addr, &username, &auth, &rhost, rport, fwd_shutdown,
                                     ) {
                                         tracing::warn!("SSH 转发错误: {e}");
                                     }
@@ -71,7 +90,9 @@ impl SshTunnel {
                         }
                     }
                     _ = shutdown_rx.changed() => {
-                        break;
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
                     }
                 }
             }
@@ -102,6 +123,7 @@ fn handle_forward(
     auth: &SshAuth,
     remote_host: &str,
     remote_port: u16,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // 建立 SSH 连接 (握手带瞬时故障重试, 避免连接池并发起链时偶发 banner 失败)
     let sess = connect_and_handshake(ssh_addr)
@@ -128,6 +150,10 @@ fn handle_forward(
     local.set_read_timeout(Some(std::time::Duration::from_millis(20)))?;
 
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+
         // remote → local: 一次性把 SSH channel 里已到达的数据全部排空, 而不是每轮只搬一块
         loop {
             match remote.read(&mut buf) {
@@ -158,20 +184,55 @@ fn handle_forward(
     Ok(())
 }
 
+fn connect_first_addr(addrs: &[SocketAddr], ssh_addr: &str) -> Result<TcpStream, AppError> {
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match last_err {
+        Some(e) => match e.kind() {
+            std::io::ErrorKind::ConnectionRefused => Err(AppError::Connection(format!(
+                "SSH 服务器拒绝连接（{ssh_addr}）：请确认 SSH 服务已启动且端口正确"
+            ))),
+            std::io::ErrorKind::TimedOut => Err(AppError::Connection(format!(
+                "连接 SSH 服务器超时（{ssh_addr}）：请检查跳板机地址、端口及防火墙规则"
+            ))),
+            _ => Err(AppError::Connection(format!(
+                "无法连接 SSH 服务器（{ssh_addr}）：{e}"
+            ))),
+        },
+        None => Err(AppError::Connection(format!(
+            "无法解析 SSH 主机地址（{ssh_addr}）：未返回可用 IP"
+        ))),
+    }
+}
+
 /// 建立 TCP + SSH 握手, 返回已握手 (未认证) 的 Session.
 /// 对 "Failed getting banner" (LIBSSH2_ERROR_SOCKET_RECV -43) 这类握手期瞬时故障
 /// 换新 TCP 连接重试, 最多 3 次. TCP 连接本身失败 (服务器不可达) 不重试, 直接返回.
 fn connect_and_handshake(ssh_addr: &str) -> Result<Session, AppError> {
-    let addr: std::net::SocketAddr = ssh_addr
-        .parse()
-        .map_err(|e| AppError::Connection(format!("无效的 SSH 地址: {e}")))?;
+    let addrs: Vec<SocketAddr> = ssh_addr
+        .to_socket_addrs()
+        .map_err(|e| {
+            AppError::Connection(format!(
+                "无法解析 SSH 主机地址（{ssh_addr}）：请检查主机名拼写或 DNS 配置（{e}）"
+            ))
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(AppError::Connection(format!(
+            "无法解析 SSH 主机地址（{ssh_addr}）：DNS 未返回有效地址"
+        )));
+    }
 
     const MAX_ATTEMPTS: usize = 3;
-    let mut last_err = String::from("SSH 握手失败");
+    let mut last_err = format!("SSH 握手失败（{ssh_addr}）");
     for attempt in 1..=MAX_ATTEMPTS {
         // TCP 连接失败 = 服务器不可达, 不重试
-        let tcp = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(10))
-            .map_err(|e| AppError::Connection(format!("无法连接 SSH 服务器 {ssh_addr}: {e}")))?;
+        let tcp = connect_first_addr(&addrs, ssh_addr)?;
         let _ = tcp.set_nodelay(true);
 
         let mut sess = Session::new()
@@ -187,7 +248,9 @@ fn connect_and_handshake(ssh_addr: &str) -> Result<Session, AppError> {
                 return Ok(sess);
             }
             Err(e) => {
-                last_err = format!("SSH 握手失败: {e}");
+                last_err = format!(
+                    "SSH 握手失败（{ssh_addr}）：请确认目标端口为 SSH 服务且网络正常（{e}）"
+                );
                 tracing::warn!("SSH 握手第 {attempt}/{MAX_ATTEMPTS} 次失败: {e}");
                 if attempt < MAX_ATTEMPTS {
                     std::thread::sleep(std::time::Duration::from_millis(400));
@@ -201,21 +264,36 @@ fn connect_and_handshake(ssh_addr: &str) -> Result<Session, AppError> {
 fn authenticate(sess: &Session, username: &str, auth: &SshAuth) -> Result<(), AppError> {
     match auth {
         SshAuth::Password(password) => {
-            sess.userauth_password(username, password)
-                .map_err(|e| AppError::Connection(format!("SSH 密码认证失败: {e}")))?;
+            sess.userauth_password(username, password).map_err(|_| {
+                AppError::Connection(format!(
+                    "SSH 密码认证失败（用户 {username}）：请检查 SSH 用户名和密码是否正确"
+                ))
+            })?;
         }
         SshAuth::PrivateKey { key_path, passphrase } => {
+            let path = Path::new(key_path);
+            if !path.exists() {
+                return Err(AppError::Connection(format!(
+                    "SSH 私钥文件不存在：{key_path}"
+                )));
+            }
             sess.userauth_pubkey_file(
                 username,
                 None,
-                Path::new(key_path),
+                path,
                 passphrase.as_deref(),
             )
-            .map_err(|e| AppError::Connection(format!("SSH 密钥认证失败: {e}")))?;
+            .map_err(|e| {
+                AppError::Connection(format!(
+                    "SSH 私钥认证失败（用户 {username}）：请检查私钥文件、私钥口令（Passphrase）及服务端 authorized_keys 配置（{e}）"
+                ))
+            })?;
         }
     }
     if !sess.authenticated() {
-        return Err(AppError::Connection("SSH 认证失败".into()));
+        return Err(AppError::Connection(format!(
+            "SSH 认证失败（用户 {username}）：请检查认证凭据"
+        )));
     }
     Ok(())
 }

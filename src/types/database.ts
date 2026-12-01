@@ -79,6 +79,13 @@ export type TabExecutor =
   | { kind: "indexInfo"; collection: string; indexName: string }
   | { kind: "collectionIndexes"; collection: string };
 
+export interface ConsoleEntry {
+  id: string;
+  runNumber: number;
+  timestamp: string;
+  lines: string[];
+}
+
 export interface EditorTab {
   id: string;
   title: string;
@@ -89,6 +96,12 @@ export interface EditorTab {
   /** 结果 tab 列表 (Find/Explain). 上限 10, 超限淘汰最早一个. */
   resultTabs: ResultTab[];
   activeResultTabId: string | null;
+  /** 独立于查询结果的 Console 输出记录（每次执行一条，按运行序号累计） */
+  consoleEntries: ConsoleEntry[];
+  consoleSeq: number;
+  activeConsoleEntryId: string | null;
+  showConsole: boolean;
+  hasUnreadConsole: boolean;
   /** 自定义执行通道 (例如 "查看索引" tab) */
   executor?: TabExecutor;
   /** 跳过编辑器 lint (展示型脚本, 例如 mongosh 等效脚本) */

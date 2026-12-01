@@ -108,6 +108,7 @@ watch(
     selectedConnId.value = props.connectionId;
     targetDb.value = props.database;
   },
+  { immediate: true },
 );
 
 async function browseDir() {
@@ -230,11 +231,11 @@ async function doRestore() {
   errorMsg.value = "";
   summary.value = null;
   progress.value = null;
-  unlisten = await listen<RestoreProgress>("restore-progress", (ev) => {
-    progress.value = ev.payload;
-  });
 
   try {
+    unlisten = await listen<RestoreProgress>("restore-progress", (ev) => {
+      progress.value = ev.payload;
+    });
     const result = await restoreBackup({
       connectionId: selectedConnId.value,
       sourceDir: dirInfo.value.dir,
@@ -247,7 +248,7 @@ async function doRestore() {
     summary.value = result;
     emit("done", result);
     // 恢复后刷新目标库的集合列表, 让侧边树能看到新集合
-    await dbStore.fetchCollections(selectedConnId.value, targetDb.value);
+    await dbStore.fetchCollections(selectedConnId.value, targetDb.value).catch(() => {});
   } catch (e) {
     errorMsg.value = String(e);
   } finally {
@@ -255,6 +256,11 @@ async function doRestore() {
     unlisten = null;
     running.value = false;
   }
+}
+
+function handleModalUpdateShow(val: boolean) {
+  if (!val && running.value) return;
+  emit("update:show", val);
 }
 
 function handleClose() {
@@ -267,8 +273,9 @@ function handleClose() {
   <n-modal
     :show="show"
     :mask-closable="!running"
+    :close-on-esc="!running"
     :trap-focus="false"
-    @update:show="emit('update:show', $event)"
+    @update:show="handleModalUpdateShow"
   >
     <n-card
       title="从备份恢复"

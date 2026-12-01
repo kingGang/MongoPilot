@@ -90,11 +90,12 @@ watch(
     running.value = false;
     if (props.collection) {
       selected.value = [props.collection];
-    } else {
+    } else if (props.connectionId && props.database) {
       await dbStore.fetchCollections(props.connectionId, props.database);
       selected.value = [...allCollections.value];
     }
   },
+  { immediate: true },
 );
 
 async function browseDir() {
@@ -120,11 +121,11 @@ async function handleRun() {
   errorMsg.value = "";
   summary.value = null;
   progress.value = null;
-  unlisten = await listen<BackupProgress>("backup-progress", (ev) => {
-    progress.value = ev.payload;
-  });
 
   try {
+    unlisten = await listen<BackupProgress>("backup-progress", (ev) => {
+      progress.value = ev.payload;
+    });
     const result = await backupDatabase({
       connectionId: props.connectionId,
       database: props.database,
@@ -147,6 +148,11 @@ async function handleRun() {
   }
 }
 
+function handleModalUpdateShow(val: boolean) {
+  if (!val && running.value) return;
+  emit("update:show", val);
+}
+
 function handleClose() {
   if (running.value) return;
   emit("update:show", false);
@@ -157,8 +163,9 @@ function handleClose() {
   <n-modal
     :show="show"
     :mask-closable="!running"
+    :close-on-esc="!running"
     :trap-focus="false"
-    @update:show="emit('update:show', $event)"
+    @update:show="handleModalUpdateShow"
   >
     <n-card
       :title="singleMode ? `备份集合 ${collection}` : `备份数据库 ${database}`"

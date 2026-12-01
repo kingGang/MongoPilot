@@ -67,9 +67,13 @@ const columns: DataTableColumns<ConnectionConfig> = [
       if (row.sshEnabled) parts.push("[SSH]");
       if (row.tls) parts.push("[TLS]");
       if (row.readOnly) parts.push("[只读]");
-      const user = row.username || "undefined";
-      const db = row.authDb || "";
-      return h("span", { style: "color:#666" }, `${parts.join("")} ${user} @ ${db}`);
+      const tags = parts.join("");
+      const authLabel =
+        row.authType === "none" || !row.username
+          ? "无认证"
+          : `${row.username}${row.authDb ? ` @ ${row.authDb}` : ""}`;
+      const label = tags ? `${tags} ${authLabel}` : authLabel;
+      return h("span", { style: "color:#666" }, label);
     },
   },
   {
@@ -145,13 +149,19 @@ async function handleToUri() {
   }
 }
 
+const testing = ref(false);
+
 async function handleTest() {
   if (!selectedConfig.value) { message.warning("请先选择一个连接"); return; }
+  if (testing.value) return;
+  testing.value = true;
   try {
     const info = await connStore.testConn(selectedConfig.value);
     message.success(`连接成功！版本: ${info.version}, 拓扑: ${info.topology}`);
   } catch (e) {
-    message.error(`连接测试失败: ${e}`);
+    message.error(`连接测试失败：${e}`, { duration: 8000, closable: true });
+  } finally {
+    testing.value = false;
   }
 }
 

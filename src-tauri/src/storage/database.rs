@@ -1,6 +1,8 @@
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use std::path::Path;
+#[cfg(test)]
 use std::str::FromStr;
+use std::time::Duration;
 
 use crate::error::AppError;
 
@@ -12,10 +14,11 @@ pub async fn init_db(app_data_dir: &Path) -> Result<DbPool, AppError> {
     std::fs::create_dir_all(app_data_dir)
         .map_err(|e| AppError::Database(sqlx::Error::Io(e)))?;
 
-    let db_url = format!("sqlite:{}?mode=rwc", db_path.display());
-    let options = SqliteConnectOptions::from_str(&db_url)
-        .map_err(AppError::Database)?
-        .create_if_missing(true);
+    let options = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(5));
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)

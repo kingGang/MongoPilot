@@ -318,7 +318,7 @@ watch(() => props.show, (show) => {
     scanToken++; // 关闭时丢弃在途扫描结果
     scanning.value = false;
   }
-});
+}, { immediate: true });
 
 const allChecked = computed(() => selectedFields.value.length === allFields.value.length);
 const someChecked = computed(() => selectedFields.value.length > 0 && !allChecked.value);
@@ -369,8 +369,6 @@ async function handleExport() {
   exportTotal.value = 0;
   exportError.value = "";
 
-  await startProgressListener();
-
   // 只下发非 auto 的 overrides
   const overrides: Record<string, string> = {};
   for (const f of selectedFields.value) {
@@ -379,6 +377,7 @@ async function handleExport() {
   }
 
   try {
+    await startProgressListener();
     const count = await invoke<number>("export_query", {
       request: {
         connectionId: selectedConnId.value,
@@ -414,6 +413,11 @@ async function handleExport() {
   }
 }
 
+function handleModalUpdateShow(val: boolean) {
+  if (!val && exporting.value) return;
+  emit("update:show", val);
+}
+
 function handleClose() {
   if (exporting.value) return; // 导出中不允许关闭
   emit("update:show", false);
@@ -425,7 +429,7 @@ const canExport = computed(() =>
 </script>
 
 <template>
-  <n-modal :show="show" :mask-closable="!exporting" :trap-focus="false" @update:show="emit('update:show', $event)">
+  <n-modal :show="show" :mask-closable="!exporting" :close-on-esc="!exporting" :trap-focus="false" @update:show="handleModalUpdateShow">
     <n-card
       title="Export"
       :bordered="false"

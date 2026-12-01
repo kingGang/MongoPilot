@@ -159,6 +159,8 @@ function startEdit(rowIdx: number, key: string, val: unknown, type: string) {
     text = String((val as Record<string, unknown>)?.$numberLong ?? val);
   } else if (type === "Decimal128") {
     text = String((val as Record<string, unknown>)?.$numberDecimal ?? val);
+  } else if (type === "ObjectId") {
+    text = String((val as Record<string, unknown>)?.$oid ?? val);
   } else {
     text = String(val ?? "");
   }
@@ -166,8 +168,10 @@ function startEdit(rowIdx: number, key: string, val: unknown, type: string) {
   editingOriginal.value = text;
 }
 
+let committingEdit = false;
+
 async function commitEdit() {
-  if (editingRow.value === null || editingKey.value === null) return;
+  if (committingEdit || editingRow.value === null || editingKey.value === null) return;
   const key = editingKey.value;
   const rowIdx = editingRow.value;
   const rawVal = editingValue.value;
@@ -179,13 +183,47 @@ async function commitEdit() {
     return;
   }
 
+  const trimmed = rawVal.trim();
   let finalVal: unknown = rawVal;
-  if (type === "Int32") finalVal = parseInt(rawVal) || 0;
-  else if (type === "Double") finalVal = parseFloat(rawVal) || 0;
-  else if (type === "Boolean") finalVal = rawVal === "true";
-  else if (type === "Int64") finalVal = { $numberLong: rawVal };
-  else if (type === "Decimal128") finalVal = { $numberDecimal: rawVal };
-  else if (type === "Date") {
+  if (type === "Int32") {
+    if (!/^-?\d+$/.test(trimmed)) {
+      message.error("Int32 必须是整数");
+      return;
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < -2147483648 || n > 2147483647) {
+      message.error("Int32 超出范围 (-2^31 ~ 2^31-1)");
+      return;
+    }
+    finalVal = n;
+  } else if (type === "Double") {
+    const n = Number(trimmed);
+    if (trimmed === "" || !Number.isFinite(n)) {
+      message.error("Double 必须是有效数字");
+      return;
+    }
+    finalVal = n;
+  } else if (type === "Boolean") {
+    finalVal = rawVal === "true";
+  } else if (type === "Int64") {
+    if (!/^-?\d+$/.test(trimmed)) {
+      message.error("Int64 必须是整数");
+      return;
+    }
+    finalVal = { $numberLong: trimmed };
+  } else if (type === "Decimal128") {
+    if (!/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      message.error("Decimal128 必须是有效数字");
+      return;
+    }
+    finalVal = { $numberDecimal: trimmed };
+  } else if (type === "ObjectId") {
+    if (!/^[0-9a-fA-F]{24}$/.test(trimmed)) {
+      message.error("ObjectId 必须是 24 位十六进制字符串");
+      return;
+    }
+    finalVal = { $oid: trimmed };
+  } else if (type === "Date") {
     const parsed = new Date(rawVal);
     if (isNaN(parsed.getTime())) {
       message.error(`时间格式错误: "${rawVal}"，请使用 ISO 格式如 2025-04-01T09:34:00+08:00`);
@@ -202,6 +240,7 @@ async function commitEdit() {
     ? String((docId as Record<string, unknown>).$oid ?? JSON.stringify(docId))
     : String(docId);
 
+  committingEdit = true;
   try {
     // 只 $set 被改的这一个字段, 不重写整条文档 (其它字段的 BSON 类型不受影响)
     await docApi.setDocumentFields(props.connectionId, props.database, props.collection, idStr, { [key]: finalVal });
@@ -212,9 +251,10 @@ async function commitEdit() {
     emit("updated");
   } catch (e) {
     message.error(`保存失败: ${e}`);
+  } finally {
+    committingEdit = false;
+    cancelEdit();
   }
-
-  cancelEdit();
 }
 
 function cancelEdit() {
@@ -497,7 +537,8 @@ watch(
                 message.warning("该结果不可编辑");
                 return;
               }
-              openDetail(key, val, row);
+              const targetDoc = props.documents[rowIdx];
+              if (targetDoc) openDetail(key, val, targetDoc);
             },
           }, "null");
         }
@@ -513,9 +554,7 @@ watch(
           return h("span", {
             style: "color:#c678dd;cursor:pointer",
             title: type === "ObjectId" ? objectIdHoverText(val) : oid,
-            innerHTML: props.searchKeyword
-              ? highlightKeyword(oid, props.searchKeyword, !!props.matchCase)
-              : oid,
+            innerHTML: highlightKeyword(oid, props.searchKeyword ?? "", !!props.matchCase),
             onClick: (e: MouseEvent) => {
               e.stopPropagation();
               docViewerIndex.value = rowIdx;
@@ -576,7 +615,8 @@ watch(
             onClick: (e: MouseEvent) => {
               e.stopPropagation();
               hoverShow.value = false;
-              openDetail(key, val, row);
+              const targetDoc = props.documents[rowIdx];
+              if (targetDoc) openDetail(key, val, targetDoc);
             },
           }, label);
         }

@@ -11,6 +11,9 @@ import type { ResultTab, ResultTabKind } from "@/types/database";
 defineProps<{
   resultTabs: ResultTab[];
   activeResultTabId: string | null;
+  consoleCount?: number;
+  consoleActive?: boolean;
+  consoleUnread?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -20,6 +23,7 @@ const emit = defineEmits<{
   closeLeft: [resultTabId: string];
   closeRight: [resultTabId: string];
   closeAll: [];
+  toggleConsole: [];
 }>();
 
 // 右键菜单状态
@@ -88,28 +92,44 @@ function renderIcon(tab: ResultTab) {
 
 <template>
   <div class="result-tabs-bar">
-    <div
-      v-for="tab in resultTabs"
-      :key="tab.id"
-      class="result-tab"
-      :class="{ active: tab.id === activeResultTabId, loading: tab.loading, error: !!tab.error }"
-      :title="tab.queryText"
-      @click="onTabClick(tab.id)"
-      @contextmenu="onCtxMenu($event, tab.id)"
-    >
-      <component :is="renderIcon(tab)" />
-      <span class="tab-title">{{ tab.title }}</span>
-      <span
-        v-if="tab.loading"
-        class="tab-loading-dot"
-        title="查询中"
-      />
-      <span
-        class="tab-close"
-        title="关闭"
-        @click="onTabClose($event, tab.id)"
-      >×</span>
+    <div class="result-tabs-scroll">
+      <div
+        v-for="tab in resultTabs"
+        :key="tab.id"
+        class="result-tab"
+        :class="{ active: !consoleActive && tab.id === activeResultTabId, loading: tab.loading, error: !!tab.error }"
+        :title="tab.queryText"
+        @click="onTabClick(tab.id)"
+        @contextmenu="onCtxMenu($event, tab.id)"
+      >
+        <component :is="renderIcon(tab)" />
+        <span class="tab-title">{{ tab.title }}</span>
+        <span
+          v-if="tab.loading"
+          class="tab-loading-dot"
+          title="查询中"
+        />
+        <span
+          class="tab-close"
+          title="关闭"
+          @click="onTabClose($event, tab.id)"
+        >×</span>
+      </div>
     </div>
+
+    <div class="console-divider" />
+    <button
+      type="button"
+      class="console-toggle-btn"
+      :class="{ active: consoleActive, unread: consoleUnread && !consoleActive }"
+      title="查看 / 切换独立的脚本 Console 输出面板"
+      @click="emit('toggleConsole')"
+    >
+      <n-icon :size="13"><ConsoleIcon /></n-icon>
+      <span>Console</span>
+      <span v-if="(consoleCount ?? 0) > 0" class="console-count">({{ consoleCount }})</span>
+      <span v-if="consoleUnread && !consoleActive" class="console-unread-dot" />
+    </button>
 
     <n-dropdown
       trigger="manual"
@@ -128,16 +148,72 @@ function renderIcon(tab: ResultTab) {
 .result-tabs-bar {
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 4px 4px 0;
+  gap: 4px;
+  padding: 4px 6px 0 4px;
   background: #f5f5f5;
   border-bottom: 1px solid #e0e0e0;
-  overflow-x: auto;
   flex-shrink: 0;
   min-height: 32px;
 }
-.result-tabs-bar::-webkit-scrollbar { height: 4px; }
-.result-tabs-bar::-webkit-scrollbar-thumb { background: #ccc; }
+.result-tabs-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+}
+.result-tabs-scroll::-webkit-scrollbar { height: 4px; }
+.result-tabs-scroll::-webkit-scrollbar-thumb { background: #ccc; }
+
+.console-divider {
+  width: 1px;
+  height: 16px;
+  background: #d9d9d9;
+  flex-shrink: 0;
+  margin: 0 2px 3px;
+}
+
+.console-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 3px 3px 0 0;
+  background: #e9e9e9;
+  color: #555;
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.console-toggle-btn:hover {
+  background: #f0f0f0;
+  color: #222;
+}
+
+.console-toggle-btn.active {
+  background: #1e1e1e;
+  border-color: #1e1e1e;
+  color: #e6e6e6;
+  margin-bottom: -1px;
+}
+
+.console-count {
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.console-unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #18a058;
+}
 
 .result-tab {
   display: inline-flex;

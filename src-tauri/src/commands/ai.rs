@@ -186,30 +186,22 @@ pub async fn suggest_indexes(
     let schema_info = schema::analyze_schema(&client, &database, &collection, 100).await?;
     let schema_text = schema::schema_to_text(&schema_info);
 
-    // 获取最近的慢查询
+    // 获取最近的慢查询（profiler 未开启或无权限时静默跳过）
     let profiler_coll = client
         .database(&database)
         .collection::<mongodb::bson::Document>("system.profile");
-    let mut cursor = profiler_coll
+    let mut slow_queries = Vec::new();
+    if let Ok(mut cursor) = profiler_coll
         .find(mongodb::bson::doc! { "ns": format!("{database}.{collection}") })
         .sort(mongodb::bson::doc! { "ts": -1 })
         .limit(10)
         .await
-        .unwrap_or_else(|_| {
-            // 如果 profiler 没开，返回空游标
-            futures::executor::block_on(async {
-                profiler_coll
-                    .find(mongodb::bson::doc! { "_id": mongodb::bson::doc! { "$exists": false } })
-                    .await
-                    .unwrap()
-            })
-        });
-
-    let mut slow_queries = Vec::new();
-    use futures::StreamExt;
-    while let Some(doc) = cursor.next().await {
-        if let Ok(doc) = doc {
-            slow_queries.push(format!("{doc}"));
+    {
+        use futures::StreamExt;
+        while let Some(doc) = cursor.next().await {
+            if let Ok(doc) = doc {
+                slow_queries.push(format!("{doc}"));
+            }
         }
     }
 

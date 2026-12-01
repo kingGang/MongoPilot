@@ -469,7 +469,7 @@ async fn dump_collection_docs(
         d.to_writer(&mut sink)
             .map_err(|e| io_err("写入 BSON 失败", e))?;
         n += 1;
-        if n % PROGRESS_EVERY == 0 {
+        if n.is_multiple_of(PROGRESS_EVERY) {
             emit_backup(
                 app,
                 "备份中",
@@ -869,11 +869,10 @@ async fn insert_batch(
             }
             Ok(n)
         }
-        // ordered:false, _id 重复的那几条失败, 其余照插.
-        // 部分失败时驱动只给一个聚合错误, 拿不到精确插入数, 按整批计 (与 stream_import 一致)
+        // ordered:false, 仅跳过 _id 重复 (11000) 的记录, 其他错误（权限/网络/校验）照常上抛
         "skip" => match coll.insert_many(batch.to_vec()).ordered(false).await {
             Ok(r) => Ok(r.inserted_ids.len() as u64),
-            Err(_) => Ok(batch.len() as u64),
+            Err(e) => crate::error::count_inserted_on_skip(e, batch.len()),
         },
         // "drop" / "insert": 目标是空集合或用户接受冲突报错
         _ => {

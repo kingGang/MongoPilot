@@ -121,18 +121,17 @@ pub async fn stream_import(
                         coll.insert_one(doc.clone()).await.map_err(AppError::Mongo)?;
                     }
                     imported += 1;
-                    if imported % 100 == 0 {
+                    if imported.is_multiple_of(100) {
                         let _ = app.emit("import-progress", ImportProgress { imported, total, phase: "导入中(覆盖模式)...".into() });
                     }
                 }
             }
             "skip" => {
-                // insert_many + ordered:false，重复 _id 跳过不报错
+                // insert_many + ordered:false，仅跳过重复键 (11000)，其余错误正常上抛
                 match coll.insert_many(chunk.to_vec()).ordered(false).await {
                     Ok(result) => { imported += result.inserted_ids.len() as u64; }
-                    Err(_) => {
-                        // 部分成功：重复的被跳过，无法精确知道插入数，按批次计
-                        imported += chunk.len() as u64;
+                    Err(e) => {
+                        imported += crate::error::count_inserted_on_skip(e, chunk.len())?;
                     }
                 }
                 let _ = app.emit("import-progress", ImportProgress { imported, total, phase: "导入中(跳过重复)...".into() });

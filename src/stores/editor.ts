@@ -1,6 +1,6 @@
 import { defineStore, acceptHMRUpdate } from "pinia";
 import { ref, computed, watch } from "vue";
-import type { EditorTab, ResultTab, ResultTabKind, TabExecutor } from "@/types/database";
+import type { ConsoleEntry, EditorTab, ResultTab, ResultTabKind, TabExecutor } from "@/types/database";
 import * as queryApi from "@/api/query";
 import * as collApi from "@/api/collectionMgmt";
 import { invoke } from "@/api/invoke";
@@ -187,6 +187,11 @@ export const useEditorStore = defineStore("editor", () => {
       content: "",
       resultTabs: [],
       activeResultTabId: null,
+      consoleEntries: [],
+      consoleSeq: 0,
+      activeConsoleEntryId: null,
+      showConsole: false,
+      hasUnreadConsole: false,
     };
     tabs.value.push(tab);
     activeTabId.value = id;
@@ -203,10 +208,19 @@ export const useEditorStore = defineStore("editor", () => {
     if (tab) tab.skipLint = skip;
   }
 
+  function abortResultTab(rt: ResultTab) {
+    if (rt.loading) {
+      rt.aborted = true;
+      rt.loading = false;
+    }
+  }
+
   function closeTab(id: string) {
     const idx = tabs.value.findIndex((t) => t.id === id);
     if (idx === -1) return;
-    tabs.value.splice(idx, 1);
+    const [closed] = tabs.value.splice(idx, 1);
+    closed.resultTabs.forEach(abortResultTab);
+    delete selectionByTab.value[id];
     rejectEdit(id); // 连带丢弃未确认的 AI 提议
     if (activeTabId.value === id) {
       activeTabId.value = tabs.value[Math.min(idx, tabs.value.length - 1)]?.id ?? null;
@@ -217,7 +231,11 @@ export const useEditorStore = defineStore("editor", () => {
     const keep = tabs.value.find((t) => t.id === id);
     if (!keep) return;
     for (const t of tabs.value) {
-      if (t.id !== id) rejectEdit(t.id);
+      if (t.id !== id) {
+        t.resultTabs.forEach(abortResultTab);
+        delete selectionByTab.value[t.id];
+        rejectEdit(t.id);
+      }
     }
     tabs.value = [keep];
     activeTabId.value = id;
@@ -226,7 +244,11 @@ export const useEditorStore = defineStore("editor", () => {
   function closeLeftOfTab(id: string) {
     const idx = tabs.value.findIndex((t) => t.id === id);
     if (idx <= 0) return;
-    for (let i = 0; i < idx; i++) rejectEdit(tabs.value[i].id);
+    for (let i = 0; i < idx; i++) {
+      tabs.value[i].resultTabs.forEach(abortResultTab);
+      delete selectionByTab.value[tabs.value[i].id];
+      rejectEdit(tabs.value[i].id);
+    }
     tabs.value.splice(0, idx);
     if (activeTabId.value && !tabs.value.some((t) => t.id === activeTabId.value)) {
       activeTabId.value = id;
@@ -236,7 +258,11 @@ export const useEditorStore = defineStore("editor", () => {
   function closeRightOfTab(id: string) {
     const idx = tabs.value.findIndex((t) => t.id === id);
     if (idx < 0 || idx === tabs.value.length - 1) return;
-    for (let i = idx + 1; i < tabs.value.length; i++) rejectEdit(tabs.value[i].id);
+    for (let i = idx + 1; i < tabs.value.length; i++) {
+      tabs.value[i].resultTabs.forEach(abortResultTab);
+      delete selectionByTab.value[tabs.value[i].id];
+      rejectEdit(tabs.value[i].id);
+    }
     tabs.value.splice(idx + 1);
     if (activeTabId.value && !tabs.value.some((t) => t.id === activeTabId.value)) {
       activeTabId.value = id;
@@ -244,7 +270,11 @@ export const useEditorStore = defineStore("editor", () => {
   }
 
   function closeAllTabs() {
-    for (const t of tabs.value) rejectEdit(t.id);
+    for (const t of tabs.value) {
+      t.resultTabs.forEach(abortResultTab);
+      rejectEdit(t.id);
+    }
+    selectionByTab.value = {};
     tabs.value = [];
     activeTabId.value = null;
   }
@@ -301,19 +331,66 @@ export const useEditorStore = defineStore("editor", () => {
     };
   }
 
-  /** 把 print()/printjson() 输出追加到该编辑器 tab 的 Console 结果页 (单例, 复用) */
+  const MAX_CONSOLE_ENTRIES = 30;
+
+  /** 把 print()/printjson() 输出记为一条独立的 Console 运行记录（不混入 Find/Explain 结果页） */
   function appendConsole(tab: EditorTab, lines: string[]) {
     if (lines.length === 0) return;
-    let rt = tab.resultTabs.find((r) => r.kind === "console") ?? null;
-    if (!rt) {
-      const draft = newResultTab("console", "", tab.resultTabs);
-      pushResultTab(tab, draft);
-      rt = tab.resultTabs.find((r) => r.id === draft.id) ?? null;
+    tab.consoleSeq += 1;
+    const entry: ConsoleEntry = {
+      id: crypto.randomUUID(),
+      runNumber: tab.consoleSeq,
+      timestamp: new Date().toLocaleTimeString(),
+      lines: [...lines],
+    };
+    tab.consoleEntries.push(entry);
+    while (tab.consoleEntries.length > MAX_CONSOLE_ENTRIES) {
+      tab.consoleEntries.shift();
     }
-    if (!rt) return;
-    const stamp = new Date().toLocaleTimeString();
-    rt.consoleLines = [...(rt.consoleLines ?? []), `--- ${stamp} ---`, ...lines];
-    rt.loading = false;
+    tab.activeConsoleEntryId = entry.id;
+    tab.hasUnreadConsole = !tab.showConsole;
+  }
+
+  function toggleConsole(editorTabId: string) {
+    const tab = tabs.value.find((t) => t.id === editorTabId);
+    if (!tab) return;
+    tab.showConsole = !tab.showConsole;
+    if (tab.showConsole) {
+      tab.hasUnreadConsole = false;
+      if (!tab.activeConsoleEntryId && tab.consoleEntries.length > 0) {
+        tab.activeConsoleEntryId = tab.consoleEntries[tab.consoleEntries.length - 1].id;
+      }
+    }
+  }
+
+  function openConsole(editorTabId: string, entryId?: string) {
+    const tab = tabs.value.find((t) => t.id === editorTabId);
+    if (!tab) return;
+    tab.showConsole = true;
+    tab.hasUnreadConsole = false;
+    if (entryId) {
+      tab.activeConsoleEntryId = entryId;
+    } else if (!tab.activeConsoleEntryId && tab.consoleEntries.length > 0) {
+      tab.activeConsoleEntryId = tab.consoleEntries[tab.consoleEntries.length - 1].id;
+    }
+  }
+
+  function closeConsole(editorTabId: string) {
+    const tab = tabs.value.find((t) => t.id === editorTabId);
+    if (tab) tab.showConsole = false;
+  }
+
+  function selectConsoleEntry(editorTabId: string, entryId: string) {
+    const tab = tabs.value.find((t) => t.id === editorTabId);
+    if (tab) tab.activeConsoleEntryId = entryId;
+  }
+
+  function clearConsole(editorTabId: string) {
+    const tab = tabs.value.find((t) => t.id === editorTabId);
+    if (!tab) return;
+    tab.consoleEntries = [];
+    tab.activeConsoleEntryId = null;
+    tab.hasUnreadConsole = false;
   }
 
   /** 新增 result tab 并 set active; 超过上限就淘汰最早那个 */
@@ -321,17 +398,22 @@ export const useEditorStore = defineStore("editor", () => {
     editorTab.resultTabs.push(rt);
     while (editorTab.resultTabs.length > MAX_RESULT_TABS) {
       const removed = editorTab.resultTabs.shift();
-      if (removed && editorTab.activeResultTabId === removed.id) {
-        editorTab.activeResultTabId = editorTab.resultTabs[0]?.id ?? null;
+      if (removed) {
+        abortResultTab(removed);
+        if (editorTab.activeResultTabId === removed.id) {
+          editorTab.activeResultTabId = editorTab.resultTabs[0]?.id ?? null;
+        }
       }
     }
     editorTab.activeResultTabId = rt.id;
+    editorTab.showConsole = false;
   }
 
   function activateResultTab(editorTabId: string, resultTabId: string) {
     const tab = tabs.value.find((t) => t.id === editorTabId);
     if (tab && tab.resultTabs.some((r) => r.id === resultTabId)) {
       tab.activeResultTabId = resultTabId;
+      tab.showConsole = false;
     }
   }
 
@@ -340,7 +422,8 @@ export const useEditorStore = defineStore("editor", () => {
     if (!tab) return;
     const idx = tab.resultTabs.findIndex((r) => r.id === resultTabId);
     if (idx === -1) return;
-    tab.resultTabs.splice(idx, 1);
+    const [removed] = tab.resultTabs.splice(idx, 1);
+    abortResultTab(removed);
     if (tab.activeResultTabId === resultTabId) {
       const nextIdx = Math.min(idx, tab.resultTabs.length - 1);
       tab.activeResultTabId = nextIdx >= 0 ? tab.resultTabs[nextIdx].id : null;
@@ -350,6 +433,9 @@ export const useEditorStore = defineStore("editor", () => {
   function closeOtherResultTabs(editorTabId: string, keepId: string) {
     const tab = tabs.value.find((t) => t.id === editorTabId);
     if (!tab) return;
+    for (const r of tab.resultTabs) {
+      if (r.id !== keepId) abortResultTab(r);
+    }
     tab.resultTabs = tab.resultTabs.filter((r) => r.id === keepId);
     tab.activeResultTabId = tab.resultTabs[0]?.id ?? null;
   }
@@ -359,7 +445,8 @@ export const useEditorStore = defineStore("editor", () => {
     if (!tab) return;
     const idx = tab.resultTabs.findIndex((r) => r.id === resultTabId);
     if (idx <= 0) return;
-    tab.resultTabs.splice(0, idx);
+    const removed = tab.resultTabs.splice(0, idx);
+    removed.forEach(abortResultTab);
     tab.activeResultTabId = resultTabId;
   }
 
@@ -368,13 +455,15 @@ export const useEditorStore = defineStore("editor", () => {
     if (!tab) return;
     const idx = tab.resultTabs.findIndex((r) => r.id === resultTabId);
     if (idx < 0) return;
-    tab.resultTabs.splice(idx + 1);
+    const removed = tab.resultTabs.splice(idx + 1);
+    removed.forEach(abortResultTab);
     tab.activeResultTabId = resultTabId;
   }
 
   function closeAllResultTabs(editorTabId: string) {
     const tab = tabs.value.find((t) => t.id === editorTabId);
     if (!tab) return;
+    tab.resultTabs.forEach(abortResultTab);
     tab.resultTabs = [];
     tab.activeResultTabId = null;
   }
@@ -504,6 +593,7 @@ export const useEditorStore = defineStore("editor", () => {
     const rt = spawnResultTab(tab, "find", resolved);
     if (!rt) return;
 
+    const reqId = rt.currentQueryId ?? undefined;
     try {
       const res = await queryApi.runQuery(
         tab.connectionId,
@@ -511,15 +601,19 @@ export const useEditorStore = defineStore("editor", () => {
         resolved,
         0,
         rt.pageSize,
-        rt.currentQueryId ?? undefined,
+        reqId,
       );
-      if (rt.aborted) return;
+      if (rt.aborted || rt.currentQueryId !== reqId) return;
+      if (reqId && pendingCounts.has(reqId)) {
+        res.totalCount = pendingCounts.get(reqId)!;
+        pendingCounts.delete(reqId);
+      }
       rt.result = res;
     } catch (e) {
-      if (rt.aborted) return;
+      if (rt.aborted || rt.currentQueryId !== reqId) return;
       rt.error = friendlyError(e);
     } finally {
-      if (!rt.aborted) rt.loading = false;
+      if (!rt.aborted && rt.currentQueryId === reqId) rt.loading = false;
     }
   }
 
@@ -635,7 +729,7 @@ export const useEditorStore = defineStore("editor", () => {
       } else {
         doc["写操作"] = "无 (脚本只有读操作, 或写操作被注释掉了)";
       }
-      if (output.length > 0) doc["脚本输出"] = `${output.length} 行 -> 见 Console 结果页`;
+      if (output.length > 0) doc["脚本输出"] = `${output.length} 行 -> 见右侧 Console 面板`;
       else if (summary.total === 0) doc["提示"] = "脚本跑完了, 但既没有写操作也没有 print 输出。";
 
       rt.result = {
@@ -644,8 +738,11 @@ export const useEditorStore = defineStore("editor", () => {
         totalCount: 1,
         executionTimeMs: Date.now() - start,
       };
-      // appendConsole 会把 Console 页设为 active; 焦点拉回写操作汇总页
       tab.activeResultTabId = rt.id;
+      if (output.length > 0) {
+        tab.showConsole = true;
+        tab.hasUnreadConsole = false;
+      }
     } catch (e) {
       if (rt.aborted) return;
       rt.error = friendlyError(e);
@@ -748,9 +845,10 @@ export const useEditorStore = defineStore("editor", () => {
       };
       return;
     }
+    const reqId = crypto.randomUUID();
     rt.loading = true;
     rt.aborted = false;
-    rt.currentQueryId = crypto.randomUUID();
+    rt.currentQueryId = reqId;
 
     const skip = (page - 1) * rt.pageSize;
     try {
@@ -760,16 +858,20 @@ export const useEditorStore = defineStore("editor", () => {
         rt.queryText,
         skip,
         rt.pageSize,
-        rt.currentQueryId,
+        reqId,
       );
-      if (rt.aborted) return;
+      if (rt.aborted || rt.currentQueryId !== reqId) return;
+      if (pendingCounts.has(reqId)) {
+        res.totalCount = pendingCounts.get(reqId)!;
+        pendingCounts.delete(reqId);
+      }
       rt.result = res;
       rt.error = null;
     } catch (e) {
-      if (rt.aborted) return;
+      if (rt.aborted || rt.currentQueryId !== reqId) return;
       rt.error = friendlyError(e);
     } finally {
-      if (!rt.aborted) rt.loading = false;
+      if (!rt.aborted && rt.currentQueryId === reqId) rt.loading = false;
     }
   }
 
@@ -782,6 +884,9 @@ export const useEditorStore = defineStore("editor", () => {
     rt.loading = false;
     rt.error = "已取消";
   }
+
+  // 缓存先于 run_query 返回到达的异步 count_documents 结果
+  const pendingCounts = new Map<string, number>();
 
   // 监听后端脚本写操作进度事件, 按 runId 找到对应 result tab 更新进度条
   listen<{ runId: string; done: number; total: number; ok: number; failed: number }>(
@@ -806,18 +911,69 @@ export const useEditorStore = defineStore("editor", () => {
     if (totalCount === -2) return; // 计数失败, 保留 -1
     for (const t of tabs.value) {
       const rt = t.resultTabs.find((r) => r.currentQueryId === queryId);
-      if (rt && rt.result) {
-        rt.result = { ...rt.result, totalCount };
+      if (rt) {
+        if (rt.result) {
+          rt.result = { ...rt.result, totalCount };
+        } else {
+          pendingCounts.set(queryId, totalCount);
+          if (pendingCounts.size > 50) {
+            const oldest = pendingCounts.keys().next().value;
+            if (oldest !== undefined) pendingCounts.delete(oldest);
+          }
+        }
         return;
       }
+    }
+    pendingCounts.set(queryId, totalCount);
+    if (pendingCounts.size > 50) {
+      const oldest = pendingCounts.keys().next().value;
+      if (oldest !== undefined) pendingCounts.delete(oldest);
     }
   }).catch(() => {
     /* 非 Tauri 环境静默 */
   });
 
-  /** 将原始错误转为友好提示 */
+  /** 将原始错误转为友好提示（已由后端格式化的中文诊断直接保留详情） */
   function friendlyError(e: unknown): string {
     const s = String(e);
+    const formattedPrefixes = [
+      "服务端版本",
+      "认证失败：",
+      "权限不足：",
+      "目标",
+      "连接超时",
+      "连接副本集",
+      "连接被拒绝",
+      "连接已断开",
+      "连接已关闭",
+      "连接配置",
+      "连接池已重置",
+      "连接 MongoDB",
+      "网络连接",
+      "网络通信超时",
+      "网络 I/O 错误",
+      "域名解析",
+      "DNS 解析",
+      "TLS ",
+      "SSH ",
+      "写入失败：",
+      "写入确认失败",
+      "批量插入失败",
+      "批量写入失败",
+      "更新失败：",
+      "查询执行超时：",
+      "查询超出内存限制：",
+      "索引操作失败：",
+      "语法或参数错误：",
+      "命令执行失败",
+      "当前节点不是可写主节点",
+      "数据库名大小写冲突：",
+      "BSON 数据",
+      "事务执行失败：",
+      "JSON 解析失败",
+      "输入无效",
+    ];
+    if (formattedPrefixes.some((p) => s.includes(p))) return s;
     if (s.includes("E11000")) return "写入失败: 重复键值 (duplicate key)";
     if (s.includes("Authentication failed")) return "认证失败: 用户名或密码错误";
     if (s.includes("not authorized")) return "权限不足: 当前用户没有执行此操作的权限";
@@ -829,8 +985,6 @@ export const useEditorStore = defineStore("editor", () => {
       return "连接已断开: 服务器关闭了连接，请重试或重新连接";
     if (s.includes("broken pipe") || s.includes("reset by peer"))
       return "连接已断开: 网络中断，请重试";
-    if (s.includes("JSON 解析失败")) return s;
-    if (s.includes("输入无效")) return s;
     return s;
   }
 
@@ -888,6 +1042,11 @@ export const useEditorStore = defineStore("editor", () => {
           content: String(t.content ?? ""),
           resultTabs: [],
           activeResultTabId: null,
+          consoleEntries: [],
+          consoleSeq: 0,
+          activeConsoleEntryId: null,
+          showConsole: false,
+          hasUnreadConsole: false,
           executor: t.executor,
           skipLint: t.skipLint,
         }));
@@ -940,6 +1099,11 @@ export const useEditorStore = defineStore("editor", () => {
     executeAll,
     executeExplain,
     appendConsole,
+    toggleConsole,
+    openConsole,
+    closeConsole,
+    selectConsoleEntry,
+    clearConsole,
     pushExternalResult,
     setTabExecutor,
     setTabSkipLint,

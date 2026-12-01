@@ -69,10 +69,45 @@ watch(
       typeName.value = getBsonType(props.value);
       validationError.value = null;
       try {
-        if (typeName.value === "String") {
-          editText.value = String(props.value ?? "");
-        } else {
-          editText.value = JSON.stringify(props.value, null, 2);
+        switch (typeName.value) {
+          case "String":
+            editText.value = String(props.value ?? "");
+            break;
+          case "Null":
+            editText.value = "null";
+            break;
+          case "ObjectId":
+            editText.value = String((props.value as Record<string, unknown>)?.$oid ?? props.value);
+            break;
+          case "Int64":
+            editText.value = String((props.value as Record<string, unknown>)?.$numberLong ?? props.value);
+            break;
+          case "Decimal128":
+            editText.value = String((props.value as Record<string, unknown>)?.$numberDecimal ?? props.value);
+            break;
+          case "Date": {
+            const d = (props.value as Record<string, unknown>)?.$date;
+            if (typeof d === "string") editText.value = d;
+            else if (typeof d === "number") editText.value = new Date(d).toISOString();
+            else if (typeof d === "object" && d && "$numberLong" in d) {
+              editText.value = new Date(Number((d as Record<string, unknown>).$numberLong)).toISOString();
+            } else {
+              editText.value = String(d ?? props.value);
+            }
+            break;
+          }
+          case "Regex": {
+            const re = (props.value as Record<string, unknown>)?.$regularExpression as
+              | Record<string, unknown>
+              | undefined;
+            editText.value = re
+              ? `/${re.pattern ?? ""}/${re.options ?? ""}`
+              : String(props.value);
+            break;
+          }
+          default:
+            editText.value = JSON.stringify(props.value, null, 2);
+            break;
         }
       } catch {
         editText.value = String(props.value);
@@ -154,7 +189,7 @@ function validateValue(text: string, type: string): string | null {
 function buildBsonValue(text: string, type: string): unknown {
   const trimmed = text.trim();
   switch (type) {
-    case "String": return trimmed;
+    case "String": return text;
     case "Int32": return parseInt(trimmed);
     case "Double": return parseFloat(trimmed);
     case "Boolean": return trimmed === "true";
@@ -394,6 +429,7 @@ const lineCount = computed(() => editText.value.split("\n").length);
             <n-select
               v-model:value="typeName"
               :options="typeOptions"
+              :disabled="readOnly"
               size="small"
             />
           </div>
@@ -420,6 +456,7 @@ const lineCount = computed(() => editText.value.split("\n").length);
               ref="textareaRef"
               v-model="editText"
               class="code-editor"
+              :readonly="readOnly"
               spellcheck="false"
               wrap="off"
               @scroll="syncScroll"
@@ -430,7 +467,7 @@ const lineCount = computed(() => editText.value.split("\n").length);
       </div>
       <template #footer>
         <div class="dialog-footer">
-          <n-button size="small" quaternary :disabled="!canViewScript" @click="handleViewScript">
+          <n-button size="small" quaternary :disabled="!canViewScript || readOnly" @click="handleViewScript">
             View generated Script...
           </n-button>
           <n-space>

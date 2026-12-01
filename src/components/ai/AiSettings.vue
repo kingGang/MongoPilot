@@ -131,11 +131,19 @@ onMounted(async () => {
   }
 });
 
-// 弹窗每次打开都重刷一次 draft (强制从 DB 拉), 避免上次没保存的修改污染 / stale cache
+// 弹窗每次打开都重刷一次 draft (强制从 DB 拉), 避免上次没保存的修改污染 / 多实例不同步
 watch(
   () => props.show,
   async (v) => {
     if (!v) return;
+    await aiStore.loadSettings();
+    if (aiStore.settings) Object.assign(settings.value, aiStore.settings);
+    settings.value.protocol ||=
+      settings.value.provider === "claude"
+        ? "anthropic"
+        : settings.value.provider === "openai"
+          ? "responses"
+          : "chat_completions";
     await aiStore.loadGlobalRules(true);
     globalRulesDraft.value = aiStore.globalRules;
     if (currentConnId.value) {

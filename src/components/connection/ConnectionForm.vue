@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, toRaw } from "vue";
+import { reactive, ref, toRaw, watch } from "vue";
 import {
   NForm,
   NFormItem,
@@ -20,6 +20,8 @@ import UriImport from "./UriImport.vue";
 
 const props = defineProps<{
   config: ConnectionConfig;
+  testing?: boolean;
+  saving?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -29,6 +31,26 @@ const emit = defineEmits<{
 }>();
 
 const form = reactive<ConnectionConfig>({ ...props.config });
+const message = useMessage();
+const exportedUri = ref("");
+
+watch(
+  () => props.config,
+  (cfg) => {
+    Object.assign(form, cfg);
+    exportedUri.value = "";
+  },
+);
+
+watch(
+  () => form.sshEnabled,
+  (enabled) => {
+    if (enabled) {
+      if (!form.sshAuthType) form.sshAuthType = "password";
+      if (!form.sshPort) form.sshPort = 22;
+    }
+  },
+);
 
 const connTypeOptions = [
   { label: "单机 (Standalone)", value: "standalone" },
@@ -48,21 +70,77 @@ const sshAuthOptions = [
   { label: "私钥", value: "privateKey" },
 ];
 
+function validateForm(requireName: boolean): string | null {
+  if (requireName && !form.name?.trim()) return "请填写连接名称";
+  if (!form.host?.trim()) return "请填写主机地址";
+  if (
+    !form.srv &&
+    (typeof form.port !== "number" ||
+      !Number.isInteger(form.port) ||
+      form.port < 1 ||
+      form.port > 65535)
+  ) {
+    return "端口号必须为 1–65535 的整数";
+  }
+  if (form.authType === "x509" && !form.tls) {
+    return "X.509 认证需要同时在「TLS/SSL」中启用 TLS 并配置客户端证书";
+  }
+  if (form.sshEnabled) {
+    if (!form.sshHost?.trim()) return "请填写 SSH 主机地址";
+    if (
+      typeof form.sshPort !== "number" ||
+      !Number.isInteger(form.sshPort) ||
+      form.sshPort < 1 ||
+      form.sshPort > 65535
+    ) {
+      return "SSH 端口必须为 1–65535 的整数";
+    }
+    if (!form.sshUsername?.trim()) return "请填写 SSH 用户名";
+    if ((form.sshAuthType || "password") === "privateKey") {
+      if (!form.sshPrivateKey?.trim()) return "请填写 SSH 私钥路径";
+    } else if (!form.sshPassword) {
+      return "请填写 SSH 密码";
+    }
+  }
+  return null;
+}
+
 function handleSave() {
+  const err = validateForm(true);
+  if (err) {
+    message.warning(err);
+    return;
+  }
   emit("save", { ...toRaw(form) });
 }
 
 function handleTest() {
+  const err = validateForm(false);
+  if (err) {
+    message.warning(err);
+    return;
+  }
   emit("test", { ...toRaw(form) });
 }
 
 function handleUriImport(imported: ConnectionConfig) {
-  Object.assign(form, imported);
-  form.id = props.config.id;
-}
+  const keepId = form.id;
+  const keepName = form.name?.trim() ? form.name : imported.name;
+  const keepGroup = form.groupPath ?? imported.groupPath;
+  const keepColor = form.color ?? imported.color;
+  const keepReadOnly = form.readOnly;
+  const keepSortOrder = form.sortOrder;
 
-const message = useMessage();
-const exportedUri = ref("");
+  Object.assign(form, imported, {
+    id: keepId,
+    name: keepName,
+    groupPath: keepGroup,
+    color: keepColor,
+    readOnly: keepReadOnly,
+    sortOrder: keepSortOrder,
+  });
+  exportedUri.value = "";
+}
 
 async function handleExportUri() {
   try {
@@ -257,9 +335,23 @@ function handleCopyUri() {
 
     <div class="form-actions">
       <n-space>
-        <n-button @click="$emit('cancel')">取消</n-button>
-        <n-button type="info" @click="handleTest">Test Connection</n-button>
-        <n-button type="primary" @click="handleSave">Save</n-button>
+        <n-button :disabled="props.saving" @click="$emit('cancel')">取消</n-button>
+        <n-button
+          type="info"
+          :loading="props.testing"
+          :disabled="props.testing || props.saving"
+          @click="handleTest"
+        >
+          Test Connection
+        </n-button>
+        <n-button
+          type="primary"
+          :loading="props.saving"
+          :disabled="props.testing || props.saving"
+          @click="handleSave"
+        >
+          Save
+        </n-button>
       </n-space>
     </div>
   </div>

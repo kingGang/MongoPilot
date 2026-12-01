@@ -13,6 +13,11 @@ function fixture() {
     content: "db.orders.find({})",
     resultTabs: [],
     activeResultTabId: null,
+    consoleEntries: [],
+    consoleSeq: 0,
+    activeConsoleEntryId: null,
+    showConsole: false,
+    hasUnreadConsole: false,
   };
   const editor: DesktopEditor = {
     tabs: [tab, { ...tab, id: "private-tab", connectionId: "private", content: "PRIVATE_SCRIPT" }],

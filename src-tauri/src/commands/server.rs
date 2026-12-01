@@ -167,7 +167,7 @@ pub async fn explain_shell_query(
     let filter_str = extract_parens(rest, "find")?;
     let filter: Document = parse_json_arg(&filter_str)?;
 
-    let after_find = &rest[rest.find(')').unwrap_or(rest.len()) + 1..];
+    let after_find = crate::query::executor::method_suffix(rest, "find")?;
     let projection = parse_chained_arg(after_find, ".projection(");
     let sort = parse_chained_arg(after_find, ".sort(");
     let skip = parse_chained_arg(after_find, ".skip(");

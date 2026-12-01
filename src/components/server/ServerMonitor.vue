@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount } from "vue";
-import { NDescriptions, NDescriptionsItem, NStatistic, NGrid, NGi, NCard, NSpin, NButton } from "naive-ui";
+import { NDescriptions, NDescriptionsItem, NStatistic, NGrid, NGi, NCard, NSpin, NButton, NAlert } from "naive-ui";
 import * as serverApi from "@/api/server";
 import type { ServerStatus } from "@/types/server";
 
@@ -8,21 +8,32 @@ const props = defineProps<{ connectionId: string }>();
 
 const status = ref<ServerStatus | null>(null);
 const loading = ref(false);
+const errorMsg = ref("");
 let timer: ReturnType<typeof setInterval> | null = null;
+let unmounted = false;
 
 onMounted(async () => {
   await refresh();
-  timer = setInterval(refresh, 5000);
+  if (!unmounted) {
+    timer = setInterval(refresh, 5000);
+  }
 });
 
 onBeforeUnmount(() => {
-  if (timer) clearInterval(timer);
+  unmounted = true;
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
 });
 
 async function refresh() {
   loading.value = true;
   try {
     status.value = await serverApi.getServerStatus(props.connectionId);
+    errorMsg.value = "";
+  } catch (e) {
+    errorMsg.value = String(e);
   } finally {
     loading.value = false;
   }
@@ -40,6 +51,7 @@ function formatUptime(seconds: number): string {
 
 <template>
   <div class="server-monitor">
+    <n-alert v-if="errorMsg" type="error" style="margin-bottom: 12px">{{ errorMsg }}</n-alert>
     <n-spin :show="loading && !status">
       <template v-if="status">
         <n-card title="服务器概览" size="small">

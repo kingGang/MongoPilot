@@ -384,13 +384,19 @@ function updateRunTarget() {
     }
   }
 
-  // 选区变空（可能是按钮点击导致失焦）→ 延迟 300ms 再覆盖
-  // 让 handleRun 有机会先用旧值
+  if (editor.hasTextFocus()) {
+    // 编辑器仍有焦点，说明用户主动取消选区或移动了光标 → 立即切到当前光标语句
+    if (_selClearTimer) { clearTimeout(_selClearTimer); _selClearTimer = null; }
+    _runTarget = getStatementByCursor();
+    return;
+  }
+
+  // 失焦引起的选区变化（可能是点击工具栏 Run 按钮）→ 短暂延迟后再刷新，让 handleRun 先取到旧值
   if (_selClearTimer) clearTimeout(_selClearTimer);
   _selClearTimer = setTimeout(() => {
     _runTarget = getStatementByCursor();
     _selClearTimer = null;
-  }, 300);
+  }, 250);
 }
 
 // 监听 runTrigger 变化 → 用缓存的 _runTarget 执行
@@ -832,7 +838,7 @@ function formatEditor() {
 }
 
 function handleRun() {
-  // Ctrl+Enter 时编辑器仍有焦点，可以直接读选区
+  // 1. 有非空选区直接执行选区
   if (editor) {
     const sel = editor.getSelection();
     if (sel && !sel.isEmpty()) {
@@ -842,8 +848,15 @@ function handleRun() {
         return;
       }
     }
+    // 2. 编辑器聚焦时（如 Ctrl+Enter / 刚修改完代码），实时取光标所在语句，不用缓存
+    if (editor.hasTextFocus()) {
+      const current = getStatementByCursor();
+      _runTarget = current;
+      emit("run", current);
+      return;
+    }
   }
-  // 否则使用缓存的 _runTarget（工具栏按钮点击时选区可能已被清除）
+  // 3. 点击工具栏按钮导致失焦 → 使用缓存的 _runTarget
   emit("run", _runTarget || getStatementByCursor());
 }
 
@@ -891,7 +904,8 @@ onMounted(() => {
   editor.onDidChangeModelContent((e) => {
     emit("update:modelValue", editor?.getValue() || "");
     updateStatementHighlight();
-    updateRunTarget();
+    if (_selClearTimer) { clearTimeout(_selClearTimer); _selClearTimer = null; }
+    _runTarget = getStatementByCursor();
     scheduleLint();
     // 用户敲触发字符 -> 强制弹补全, 防止 Monaco 在某些状态下 suggestOnTriggerCharacters
     // 失活 (例如多 tab 切换 / HMR 后) 导致 `db.user.` 后没提示.
@@ -977,10 +991,15 @@ watch(() => props.modelValue, (newVal) => {
 });
 
 onBeforeUnmount(() => {
+  if (_selClearTimer) { clearTimeout(_selClearTimer); _selClearTimer = null; }
+  if (lintTimer) { clearTimeout(lintTimer); lintTimer = null; }
   editor?.dispose();
+  editor = null;
   diffEditor?.dispose();
+  diffEditor = null;
   diffModels?.original.dispose();
   diffModels?.modified.dispose();
+  diffModels = null;
 });
 </script>
 

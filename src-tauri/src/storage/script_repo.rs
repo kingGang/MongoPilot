@@ -124,6 +124,14 @@ pub async fn create_folder(pool: &SqlitePool, path: &str) -> Result<(), AppError
     Ok(())
 }
 
+fn escape_like_prefix(path: &str) -> String {
+    let escaped = path
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("{escaped}/%")
+}
+
 /// 删除文件夹.
 /// - cascade = true: 连同里面的脚本一起删
 /// - cascade = false: 文件夹非空时返回错误
@@ -131,11 +139,11 @@ pub async fn delete_folder(pool: &SqlitePool, path: &str, cascade: bool) -> Resu
     if path.is_empty() {
         return Err(AppError::InvalidInput("不能删除根目录".into()));
     }
-    // 该文件夹及其所有子孙文件夹的路径前缀
-    let prefix_like = format!("{path}/%");
+    // 该文件夹及其所有子孙文件夹的路径前缀（转义 % / _ 避免误伤其他前缀相似的目录）
+    let prefix_like = escape_like_prefix(path);
     if !cascade {
         let count: (i64,) = sqlx::query_as(
-            r#"SELECT COUNT(*) FROM scripts WHERE folder_path = ? OR folder_path LIKE ?"#,
+            r#"SELECT COUNT(*) FROM scripts WHERE folder_path = ? OR folder_path LIKE ? ESCAPE '\'"#,
         )
         .bind(path)
         .bind(&prefix_like)
@@ -150,14 +158,14 @@ pub async fn delete_folder(pool: &SqlitePool, path: &str, cascade: bool) -> Resu
         }
     }
     // 删除该路径下/孙路径下的脚本
-    sqlx::query("DELETE FROM scripts WHERE folder_path = ? OR folder_path LIKE ?")
+    sqlx::query("DELETE FROM scripts WHERE folder_path = ? OR folder_path LIKE ? ESCAPE '\\'")
         .bind(path)
         .bind(&prefix_like)
         .execute(pool)
         .await
         .map_err(AppError::Database)?;
     // 删除该文件夹及其子文件夹
-    sqlx::query("DELETE FROM script_folders WHERE path = ? OR path LIKE ?")
+    sqlx::query("DELETE FROM script_folders WHERE path = ? OR path LIKE ? ESCAPE '\\'")
         .bind(path)
         .bind(&prefix_like)
         .execute(pool)
@@ -180,6 +188,7 @@ pub async fn rename_folder(
     }
     let old_prefix = format!("{old_path}/");
     let new_prefix = format!("{new_path}/");
+    let old_like = escape_like_prefix(old_path);
 
     let mut tx = pool.begin().await.map_err(AppError::Database)?;
 
@@ -187,11 +196,11 @@ pub async fn rename_folder(
     sqlx::query(
         r#"UPDATE script_folders
            SET path = ? || substr(path, length(?) + 1)
-           WHERE path LIKE ?"#,
+           WHERE path LIKE ? ESCAPE '\'"#,
     )
     .bind(&new_prefix)
     .bind(&old_prefix)
-    .bind(format!("{old_prefix}%"))
+    .bind(&old_like)
     .execute(&mut *tx)
     .await
     .map_err(AppError::Database)?;
@@ -216,15 +225,60 @@ pub async fn rename_folder(
     sqlx::query(
         r#"UPDATE scripts
            SET folder_path = ? || substr(folder_path, length(?) + 1)
-           WHERE folder_path LIKE ?"#,
+           WHERE folder_path LIKE ? ESCAPE '\'"#,
     )
     .bind(&new_prefix)
     .bind(&old_prefix)
-    .bind(format!("{old_prefix}%"))
+    .bind(&old_like)
     .execute(&mut *tx)
     .await
     .map_err(AppError::Database)?;
 
     tx.commit().await.map_err(AppError::Database)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::database::init_test_db;
+
+    fn make_script(id: &str, folder_path: &str, name: &str, content: &str) -> ScriptRow {
+        ScriptRow {
+            id: id.to_string(),
+            name: name.to_string(),
+            folder_path: folder_path.to_string(),
+            content: content.to_string(),
+            connection_id: None,
+            database_name: None,
+            sort_order: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_folder_does_not_match_like_wildcards() {
+        let pool = init_test_db().await;
+        create_folder(&pool, "a_b").await.unwrap();
+        create_folder(&pool, "a_b/sub").await.unwrap();
+        create_folder(&pool, "aXb").await.unwrap();
+        create_folder(&pool, "aXb/sub").await.unwrap();
+
+        insert_script(&pool, &make_script("s1", "a_b/sub", "s1", "// 1"))
+            .await
+            .unwrap();
+        insert_script(&pool, &make_script("s2", "aXb/sub", "s2", "// 2"))
+            .await
+            .unwrap();
+
+        delete_folder(&pool, "a_b", true).await.unwrap();
+
+        let folders = list_folders(&pool).await.unwrap();
+        let folder_paths: Vec<&str> = folders.iter().map(|f| f.path.as_str()).collect();
+        let scripts = list_scripts(&pool).await.unwrap();
+        assert_eq!(folder_paths, vec!["aXb", "aXb/sub"]);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].id, "s2");
+    }
 }

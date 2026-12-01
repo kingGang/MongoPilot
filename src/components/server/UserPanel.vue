@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, onMounted, h } from "vue";
 import {
   NDataTable, NButton, NModal, NCard, NForm, NFormItem, NInput, NSpace,
   NSelect, useMessage, useDialog,
@@ -89,8 +89,21 @@ const columns: DataTableColumns = [
     render: (row: any) => row.roles.map((r: any) => `${r.role}@${r.db}`).join(", "),
   },
   {
-    title: "操作", key: "actions", width: 80,
-    render: (row: any) => `删除|${handleDrop.name}`.split("|")[0] + (row ? "" : ""),
+    title: "操作",
+    key: "actions",
+    width: 80,
+    render: (row: any) =>
+      h(
+        NButton,
+        {
+          size: "tiny",
+          type: "error",
+          quaternary: true,
+          disabled: isReadOnly.value,
+          onClick: () => handleDrop(row.user),
+        },
+        { default: () => "删除" },
+      ),
   },
 ];
 </script>

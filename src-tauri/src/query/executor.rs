@@ -30,6 +30,7 @@ pub struct QueryResult {
 /// 调用 `count_documents` 并通过 Tauri 事件推回前端。
 #[derive(Debug, Clone)]
 pub struct PendingCount {
+    pub database_name: String,
     pub collection_name: String,
     pub filter: Document,
     /// 用户原始 `.limit(N)`，用于 UI 侧 `min(count, limit)` 的效果计算。
@@ -358,10 +359,10 @@ pub async fn execute_shell_query(
         let user_doc: Document = serde_json::from_str(&cleaned)
             .map_err(|e| AppError::InvalidInput(format!("无法解析用户文档: {e}")))?;
         let mut cmd = doc! { "createUser": user_doc.get_str("user").unwrap_or("") };
-        if let Some(pwd) = user_doc.get_str("pwd").ok() {
+        if let Ok(pwd) = user_doc.get_str("pwd") {
             cmd.insert("pwd", pwd);
         }
-        if let Some(roles) = user_doc.get_array("roles").ok() {
+        if let Ok(roles) = user_doc.get_array("roles") {
             cmd.insert("roles", roles.clone());
         }
         db.run_command(cmd).await.map_err(AppError::Mongo)?;
@@ -587,6 +588,7 @@ async fn execute_find(
         (
             -1_i64,
             Some(PendingCount {
+                database_name: collection.namespace().db,
                 collection_name: collection.name().to_string(),
                 filter: filter.clone(),
                 user_limit,
@@ -1536,7 +1538,7 @@ pub fn parse_chained_arg(chain: &str, method: &str) -> Option<String> {
     while i < after.len() {
         let c = after[i];
         if c == '"' || c == '\'' || c == '`' {
-            i = skip_string_literal(&after, i);
+            i = skip_string_literal(after, i);
             continue;
         }
         match c {
@@ -1557,6 +1559,7 @@ pub fn parse_chained_arg(chain: &str, method: &str) -> Option<String> {
 }
 
 /// 从链式调用中提取 .limit(N)
+#[cfg(test)]
 fn parse_chained_limit(chain: &str) -> Option<i64> {
     let arg = parse_chained_arg(chain, ".limit(")?;
     arg.trim().parse::<i64>().ok()
@@ -1595,7 +1598,7 @@ pub fn extract_parens(rest: &str, method: &str) -> Result<String, AppError> {
 }
 
 /// 返回方法右括号后的链式调用, 字符串内的括号不参与计数。
-fn method_suffix<'a>(rest: &'a str, method: &str) -> Result<&'a str, AppError> {
+pub fn method_suffix<'a>(rest: &'a str, method: &str) -> Result<&'a str, AppError> {
     let prefix = format!("{method}(");
     let inner = rest
         .strip_prefix(&prefix)

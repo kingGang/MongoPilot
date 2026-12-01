@@ -10,7 +10,9 @@ use tauri::{AppHandle, Emitter};
 
 use crate::error::AppError;
 
-use super::executor::{aggregate_pipeline_from_arg, extract_parens, parse_chained_arg, parse_json_arg};
+use super::executor::{
+    aggregate_pipeline_from_arg, extract_parens, method_suffix, parse_chained_arg, parse_json_arg,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,7 +229,7 @@ async fn build_find_cursor(
     let filter_str = extract_parens(rest, "find")?;
     let filter: Document = parse_json_arg(&filter_str)?;
 
-    let after_find = &rest[rest.find(')').unwrap_or(rest.len()) + 1..];
+    let after_find = method_suffix(rest, "find")?;
     let projection = parse_chained_arg(after_find, ".projection(");
     let sort = parse_chained_arg(after_find, ".sort(");
     let limit = parse_chained_arg(after_find, ".limit(").and_then(|s| s.trim().parse::<i64>().ok());
@@ -332,7 +334,7 @@ pub async fn stream_export(
             let header: Vec<String> = req.fields.iter().map(|f| escape_csv(f, sep)).collect();
             writeln!(writer, "{}", header.join(sep)).ok();
         }
-        "simple-json" | "mongoshell" => { write!(writer, "[\n").ok(); }
+        "simple-json" | "mongoshell" => { writeln!(writer, "[").ok(); }
         "html" => {
             write!(writer, "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Export</title>\
             <style>table{{border-collapse:collapse;font-family:sans-serif;font-size:13px}}\
@@ -342,7 +344,7 @@ pub async fn stream_export(
             for f in &req.fields {
                 write!(writer, "<th>{}</th>", escape_html(f)).ok();
             }
-            write!(writer, "</tr></thead><tbody>\n").ok();
+            writeln!(writer, "</tr></thead><tbody>").ok();
         }
         "sql" => {
             writeln!(writer, "-- Exported from MongoPilot").ok();
@@ -358,7 +360,7 @@ pub async fn stream_export(
         match fmt {
             "simple-json" => {
                 let json = doc_to_simple_json(&doc, &req.fields, overrides);
-                if count > 1 { write!(writer, ",\n").ok(); }
+                if count > 1 { writeln!(writer, ",").ok(); }
                 write!(writer, "  {}", serde_json::to_string_pretty(&json).unwrap_or_default()).ok();
             }
             "ejson" => {
@@ -375,7 +377,7 @@ pub async fn stream_export(
             }
             "mongoshell" => {
                 let json = doc_to_simple_json(&doc, &req.fields, overrides);
-                if count > 1 { write!(writer, ",\n").ok(); }
+                if count > 1 { writeln!(writer, ",").ok(); }
                 write!(writer, "  {}", serde_json::to_string_pretty(&json).unwrap_or_default()).ok();
             }
             "jsonl" => {
@@ -412,7 +414,7 @@ pub async fn stream_export(
             }
         }
 
-        if count % 500 == 0 {
+        if count.is_multiple_of(500) {
             let _ = app.emit("export-progress", ExportProgress { exported: count, total });
         }
     }
@@ -500,7 +502,7 @@ async fn export_xlsx(
         }
 
         row += 1;
-        if count % 500 == 0 {
+        if count.is_multiple_of(500) {
             let _ = app.emit("export-progress", ExportProgress { exported: count, total });
         }
     }
@@ -551,7 +553,7 @@ fn write_bson_to_cell(
         Bson::Double(n) => { ws.write_number(row, col, *n).ok(); }
         Bson::Boolean(b) => { ws.write_boolean(row, col, *b).ok(); }
         Bson::Null => { ws.write_string(row, col, "").ok(); }
-        Bson::ObjectId(oid) => { ws.write_string(row, col, &oid.to_hex()).ok(); }
+        Bson::ObjectId(oid) => { ws.write_string(row, col, oid.to_hex()).ok(); }
         Bson::DateTime(dt) => {
             if let Some(excel_dt) = bson_dt_to_excel(dt) {
                 ws.write_datetime_with_format(row, col, &excel_dt, date_fmt).ok();
@@ -560,7 +562,7 @@ fn write_bson_to_cell(
                 ws.write_number(row, col, dt.timestamp_millis() as f64).ok();
             }
         }
-        Bson::Decimal128(d) => { ws.write_string(row, col, &d.to_string()).ok(); }
+        Bson::Decimal128(d) => { ws.write_string(row, col, d.to_string()).ok(); }
         Bson::Array(_) | Bson::Document(_) => {
             let json = serde_json::to_string(&bson_to_simple(val)).unwrap_or_default();
             ws.write_string(row, col, &json).ok();
@@ -571,10 +573,10 @@ fn write_bson_to_cell(
             ws.write_string(row, col, &b64).ok();
         }
         Bson::RegularExpression(re) => {
-            ws.write_string(row, col, &format!("/{}/{}", re.pattern, re.options)).ok();
+            ws.write_string(row, col, format!("/{}/{}", re.pattern, re.options)).ok();
         }
         Bson::Timestamp(ts) => {
-            ws.write_string(row, col, &format!("Timestamp({}, {})", ts.time, ts.increment)).ok();
+            ws.write_string(row, col, format!("Timestamp({}, {})", ts.time, ts.increment)).ok();
         }
         _ => {
             let s = serde_json::to_string(&bson_to_simple(val)).unwrap_or_default();
@@ -636,7 +638,7 @@ fn find_to_pipeline(rest: &str) -> Result<Vec<Document>, AppError> {
     let filter_str = extract_parens(rest, "find")?;
     let filter: Document = parse_json_arg(&filter_str)?;
 
-    let after_find = &rest[rest.find(')').unwrap_or(rest.len()) + 1..];
+    let after_find = method_suffix(rest, "find")?;
     let projection = parse_chained_arg(after_find, ".projection(");
     let sort = parse_chained_arg(after_find, ".sort(");
     let limit = parse_chained_arg(after_find, ".limit(").and_then(|s| s.trim().parse::<i64>().ok());

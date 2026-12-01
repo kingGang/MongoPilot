@@ -34,6 +34,7 @@ import ShellPreflightDialog, { type PreflightSnapshot } from "@/components/edito
 import VisualQueryBuilder from "@/components/editor/VisualQueryBuilder.vue";
 import AggregationBuilder from "@/components/editor/AggregationBuilder.vue";
 import ResultPanel from "@/components/result/ResultPanel.vue";
+import ConsolePanel from "@/components/result/ConsolePanel.vue";
 import ResultTabsBar from "@/components/result/ResultTabsBar.vue";
 import QueryHistory from "@/components/editor/QueryHistory.vue";
 import AiChatPanel from "@/components/ai/AiChatPanel.vue";
@@ -388,7 +389,7 @@ async function handleConnect(config: ConnectionConfig) {
     msg.success("连接成功");
   } catch (e) {
     loading.destroy();
-    msg.error(`连接失败: ${e}`, { duration: 5000 });
+    msg.error(`连接失败：${e}`, { duration: 8000, closable: true });
   }
 }
 
@@ -643,6 +644,16 @@ function handleExported(count: number) {
 const importCollCtx = ref<{ connId: string; db: string; coll: string } | null>(null);
 const exportCollCtx = ref<{ connId: string; db: string; coll: string } | null>(null);
 
+function handleImportDialogShow(val: boolean) {
+  showImportDialog.value = val;
+  if (!val) importCollCtx.value = null;
+}
+
+function handleExportDialogShow(val: boolean) {
+  showExportDialog.value = val;
+  if (!val) exportCollCtx.value = null;
+}
+
 function handleImportColl(connId: string, db: string, coll: string) {
   importCollCtx.value = { connId, db, coll };
   showImportDialog.value = true;
@@ -668,8 +679,8 @@ function handleRestoreDb(connId: string, db: string) {
 /** 菜单栏入口: 用当前活跃 tab 的连接/库 */
 function handleBackupFromMenu(restore: boolean) {
   const tab = editorStore.activeTab;
-  if (!tab) {
-    msg.warning("请先连接到一个数据库");
+  if (!tab || !tab.database) {
+    msg.warning("请先选择一个数据库");
     return;
   }
   if (restore) handleRestoreDb(tab.connectionId, tab.database);
@@ -848,17 +859,30 @@ function handleMenuAction(key: string) {
                         <template #2>
                           <div class="split-pane result-pane">
                             <ResultTabsBar
-                              v-if="tab.resultTabs.length > 0"
+                              v-if="tab.resultTabs.length > 0 || tab.consoleEntries.length > 0 || tab.showConsole"
                               :result-tabs="tab.resultTabs"
                               :active-result-tab-id="tab.activeResultTabId"
+                              :console-count="tab.consoleEntries.length"
+                              :console-active="tab.showConsole"
+                              :console-unread="tab.hasUnreadConsole"
                               @activate="editorStore.activateResultTab(tab.id, $event)"
                               @close="editorStore.closeResultTab(tab.id, $event)"
                               @close-left="editorStore.closeLeftOfResultTab(tab.id, $event)"
                               @close-right="editorStore.closeRightOfResultTab(tab.id, $event)"
                               @close-others="editorStore.closeOtherResultTabs(tab.id, $event)"
                               @close-all="editorStore.closeAllResultTabs(tab.id)"
+                              @toggle-console="editorStore.toggleConsole(tab.id)"
+                            />
+                            <ConsolePanel
+                              v-if="tab.showConsole"
+                              :entries="tab.consoleEntries"
+                              :active-entry-id="tab.activeConsoleEntryId"
+                              @select="editorStore.selectConsoleEntry(tab.id, $event)"
+                              @clear="editorStore.clearConsole(tab.id)"
+                              @close="editorStore.closeConsole(tab.id)"
                             />
                             <ResultPanel
+                              v-else
                               :result-tab="activeResultOf(tab)"
                               :connection-id="tab.connectionId"
                               :database="tab.database"
@@ -1018,22 +1042,24 @@ function handleMenuAction(key: string) {
     <!-- 导入 -->
     <ImportDialog
       v-if="activeTab || importCollCtx"
-      v-model:show="showImportDialog"
+      :show="showImportDialog"
       :connection-id="importCollCtx?.connId ?? activeTab?.connectionId ?? ''"
       :database="importCollCtx?.db ?? activeTab?.database ?? ''"
       :collection="importCollCtx?.coll ?? activeTab?.collection ?? ''"
+      @update:show="handleImportDialogShow"
       @imported="(c) => { handleImported(c); importCollCtx = null; }"
     />
 
     <!-- 导出 -->
     <ExportDialog
       v-if="(activeTab && editorStore.activeResultTab?.result) || exportCollCtx"
-      v-model:show="showExportDialog"
+      :show="showExportDialog"
       :documents="editorStore.activeResultTab?.result?.documents ?? []"
       :connection-id="exportCollCtx?.connId ?? activeTab?.connectionId ?? ''"
       :database="exportCollCtx?.db ?? activeTab?.database ?? ''"
       :collection="exportCollCtx?.coll ?? activeTab?.collection ?? ''"
       :query-text="activeTab?.content ?? ''"
+      @update:show="handleExportDialogShow"
       @exported="(c) => { handleExported(c); exportCollCtx = null; }"
     />
 

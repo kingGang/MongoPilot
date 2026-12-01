@@ -119,8 +119,7 @@ function toggleAll() {
 const matchSet = computed(() => new Set(props.matchDocIndexes ?? []));
 
 function hl(text: string): string {
-  if (!props.searchKeyword) return text;
-  return highlightKeyword(text, props.searchKeyword, !!props.matchCase);
+  return highlightKeyword(text, props.searchKeyword ?? "", !!props.matchCase);
 }
 
 // 发现 activeMatchDocIndex 改变 -> 自动展开该文档并滚动到可视区
@@ -272,8 +271,10 @@ function startInlineEdit(row: RowItem) {
   editingOriginal.value = text;
 }
 
+let committingInline = false;
+
 async function commitInlineEdit() {
-  if (editingDocIndex.value < 0 || editingKey.value === null) return;
+  if (committingInline || editingDocIndex.value < 0 || editingKey.value === null) return;
   const docIdx = editingDocIndex.value;
   const key = editingKey.value;
   const type = editingType.value;
@@ -281,18 +282,46 @@ async function commitInlineEdit() {
 
   if (raw === editingOriginal.value) { cancelInlineEdit(); return; }
 
+  const trimmed = raw.trim();
   let finalVal: unknown = raw;
-  if (type === "Int32") finalVal = parseInt(raw) || 0;
-  else if (type === "Double") finalVal = parseFloat(raw) || 0;
-  else if (type === "Boolean") finalVal = raw === "true";
-  else if (type === "Int64") finalVal = { $numberLong: raw };
-  else if (type === "Decimal128") finalVal = { $numberDecimal: raw };
-  else if (type === "ObjectId") {
-    if (!/^[0-9a-fA-F]{24}$/.test(raw.trim())) {
+  if (type === "Int32") {
+    if (!/^-?\d+$/.test(trimmed)) {
+      message.error("Int32 必须是整数");
+      return;
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < -2147483648 || n > 2147483647) {
+      message.error("Int32 超出范围 (-2^31 ~ 2^31-1)");
+      return;
+    }
+    finalVal = n;
+  } else if (type === "Double") {
+    const n = Number(trimmed);
+    if (trimmed === "" || !Number.isFinite(n)) {
+      message.error("Double 必须是有效数字");
+      return;
+    }
+    finalVal = n;
+  } else if (type === "Boolean") {
+    finalVal = raw === "true";
+  } else if (type === "Int64") {
+    if (!/^-?\d+$/.test(trimmed)) {
+      message.error("Int64 必须是整数");
+      return;
+    }
+    finalVal = { $numberLong: trimmed };
+  } else if (type === "Decimal128") {
+    if (!/^-?\d+(\.\d+)?$/.test(trimmed)) {
+      message.error("Decimal128 必须是有效数字");
+      return;
+    }
+    finalVal = { $numberDecimal: trimmed };
+  } else if (type === "ObjectId") {
+    if (!/^[0-9a-fA-F]{24}$/.test(trimmed)) {
       message.error("ObjectId 必须是 24 位十六进制字符串");
       return; // 留在编辑态, 用户修正
     }
-    finalVal = { $oid: raw.trim() };
+    finalVal = { $oid: trimmed };
   } else if (type === "Date") {
     const parsed = new Date(raw);
     if (isNaN(parsed.getTime())) {
@@ -308,6 +337,7 @@ async function commitInlineEdit() {
     return;
   }
   const docId = extractDocId(doc);
+  committingInline = true;
   try {
     // 只 $set 被改的这一个字段, 不重写整条文档
     await docApi.setDocumentFields(props.connectionId, props.database, props.collection, docId, { [key]: finalVal });
@@ -317,8 +347,10 @@ async function commitInlineEdit() {
     emit("updated");
   } catch (e) {
     message.error(`保存失败: ${e}`);
+  } finally {
+    committingInline = false;
+    cancelInlineEdit();
   }
-  cancelInlineEdit();
 }
 
 /** ValueDetail 保存成功 -> 标 dirty + 通知父组件 */

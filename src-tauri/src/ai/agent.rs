@@ -660,18 +660,16 @@ impl AgentRuntime {
                 call.name.as_str(),
                 "describe_collection" | "find_documents" | "aggregate" | "explain"
             ) && !failed
-            {
-                if context.connection_id.as_deref() != Some(id)
+                && (context.connection_id.as_deref() != Some(id)
                     || context.database.as_deref() != Some(db)
-                    || context.collection.as_deref() != Some(coll)
-                {
-                    *context = AgentContext {
-                        connection_id: Some(id.into()),
-                        database: Some(db.into()),
-                        collection: Some(coll.into()),
-                        ..Default::default()
-                    };
-                }
+                    || context.collection.as_deref() != Some(coll))
+            {
+                *context = AgentContext {
+                    connection_id: Some(id.into()),
+                    database: Some(db.into()),
+                    collection: Some(coll.into()),
+                    ..Default::default()
+                };
             }
             return Ok((context::bounded_result(result), failed));
         }

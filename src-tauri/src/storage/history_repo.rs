@@ -18,6 +18,7 @@ pub struct HistoryRow {
     pub created_at: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_history(
     pool: &SqlitePool,
     connection_id: &str,

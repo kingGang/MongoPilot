@@ -76,11 +76,10 @@ pub async fn run_query(
     if let Ok(qr) = &result {
         if let (Some(pc), Some(qid)) = (qr.pending_count.clone(), request.query_id.clone()) {
             let client = client.clone();
-            let db_name = request.database.clone();
             let app_handle = app.clone();
             tokio::spawn(async move {
                 let coll = client
-                    .database(&db_name)
+                    .database(&pc.database_name)
                     .collection::<Document>(&pc.collection_name);
                 let Ok(cnt) = coll.count_documents(pc.filter).await else {
                     let _ = app_handle.emit(

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onUnmounted } from "vue";
 import {
-  NModal, NCard, NButton, NSelect, NInput, NSpace, NIcon, NProgress,
+  NModal, NCard, NButton, NSelect, NInput, NSpace, NIcon, NProgress, useDialog,
 } from "naive-ui";
 import { FolderOpen as BrowseIcon, Download as ImportIcon } from "@vicons/ionicons5";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
@@ -24,6 +24,7 @@ const emit = defineEmits<{
 
 const connStore = useConnectionStore();
 const dbStore = useDatabaseStore();
+const dialog = useDialog();
 
 // ---- Target 选择 ----
 const selectedConnId = ref(props.connectionId);
@@ -124,11 +125,11 @@ watch(() => props.show, async (show) => {
     importedCount.value = 0;
     previewData.value = null;
     // 加载集合列表
-    if (selectedDb.value) {
+    if (selectedConnId.value && selectedDb.value) {
       await dbStore.fetchCollections(selectedConnId.value, selectedDb.value);
     }
   }
-});
+}, { immediate: true });
 
 // ---- 浏览文件 ----
 async function browseFile() {
@@ -141,11 +142,13 @@ async function browseFile() {
   if (path) {
     filePath.value = path as string;
     previewData.value = null;
-    // 从文件名提取集合名：playerFollow.json → playerFollow
-    const fileName = String(path).replace(/\\/g, "/").split("/").pop() ?? "";
-    const nameWithoutExt = fileName.replace(/\.(json|jsonl|csv)$/i, "");
-    if (nameWithoutExt) {
-      selectedColl.value = nameWithoutExt;
+    // 仅在尚未指定目标集合时才从文件名推导集合名，避免悄悄覆盖用户选中的集合
+    if (!selectedColl.value.trim()) {
+      const fileName = String(path).replace(/\\/g, "/").split("/").pop() ?? "";
+      const nameWithoutExt = fileName.replace(/\.(json|jsonl|csv)$/i, "");
+      if (nameWithoutExt) {
+        selectedColl.value = nameWithoutExt;
+      }
     }
   }
 }
@@ -252,21 +255,16 @@ function parseCsvLine(line: string): string[] {
 }
 
 // ---- 执行导入 ----
-async function handleExecute() {
-  if (connStore.isReadOnly(selectedConnId.value)) {
-    importError.value = "只读连接: 不允许导入数据";
-    return;
-  }
-  if (!filePath.value || !selectedColl.value) return;
+async function doImport() {
+  if (!filePath.value || !selectedDb.value || !selectedColl.value) return;
   importing.value = true;
   importError.value = "";
   importedCount.value = 0;
   importTotal.value = 0;
   importPhase.value = "准备中...";
 
-  await startProgressListener();
-
   try {
+    await startProgressListener();
     const count = await invoke<number>("stream_import", {
       request: {
         connectionId: selectedConnId.value,
@@ -289,6 +287,33 @@ async function handleExecute() {
   }
 }
 
+function handleExecute() {
+  if (connStore.isReadOnly(selectedConnId.value)) {
+    importError.value = "只读连接: 不允许导入数据";
+    return;
+  }
+  if (!filePath.value || !selectedDb.value || !selectedColl.value) return;
+
+  if (insertionMode.value === "overwrite") {
+    dialog.warning({
+      title: "确认覆盖导入",
+      content: `将按 _id 覆盖集合「${selectedDb.value}.${selectedColl.value}」中已存在的文档，是否继续？`,
+      positiveText: "确认导入",
+      negativeText: "取消",
+      onPositiveClick: () => {
+        void doImport();
+      },
+    });
+    return;
+  }
+  void doImport();
+}
+
+function handleModalUpdateShow(val: boolean) {
+  if (!val && importing.value) return;
+  emit("update:show", val);
+}
+
 function handleClose() {
   if (importing.value) return;
   emit("update:show", false);
@@ -298,6 +323,7 @@ const targetIsReadOnly = computed(() => connStore.isReadOnly(selectedConnId.valu
 
 const canExecute = computed(() =>
   filePath.value.length > 0
+  && selectedDb.value.length > 0
   && selectedColl.value.length > 0
   && !importing.value
   && !targetIsReadOnly.value,
@@ -305,7 +331,7 @@ const canExecute = computed(() =>
 </script>
 
 <template>
-  <n-modal :show="show" :mask-closable="!importing" :trap-focus="false" @update:show="emit('update:show', $event)">
+  <n-modal :show="show" :mask-closable="!importing" :close-on-esc="!importing" :trap-focus="false" @update:show="handleModalUpdateShow">
     <n-card
       title="Import Documents Into the Collection"
       :bordered="false"
