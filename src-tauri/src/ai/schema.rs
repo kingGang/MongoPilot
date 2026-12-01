@@ -64,7 +64,7 @@ pub async fn analyze_schema(
                 .into_iter()
                 .map(|(t, c)| TypeCount { bson_type: t, count: c })
                 .collect();
-            type_counts.sort_by(|a, b| b.count.cmp(&a.count));
+            type_counts.sort_by_key(|a| std::cmp::Reverse(a.count));
 
             FieldInfo {
                 name,

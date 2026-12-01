@@ -103,7 +103,7 @@ fn file_len(path: &Path) -> u64 {
 /// (gzip 还要写 trailer), 所以不依赖 Drop.
 enum BsonSink {
     Plain(BufWriter<std::fs::File>),
-    Gz(GzEncoder<BufWriter<std::fs::File>>),
+    Gz(Box<GzEncoder<BufWriter<std::fs::File>>>),
 }
 
 impl Write for BsonSink {
@@ -126,7 +126,7 @@ impl BsonSink {
         let file = std::fs::File::create(path).map_err(|e| io_err("创建文件失败", e))?;
         let buf = BufWriter::new(file);
         Ok(if gzip {
-            BsonSink::Gz(GzEncoder::new(buf, Compression::default()))
+            BsonSink::Gz(Box::new(GzEncoder::new(buf, Compression::default())))
         } else {
             BsonSink::Plain(buf)
         })
@@ -136,7 +136,7 @@ impl BsonSink {
         match self {
             BsonSink::Plain(mut w) => w.flush().map_err(|e| io_err("写入文件失败", e)),
             BsonSink::Gz(w) => {
-                let mut inner = w.finish().map_err(|e| io_err("gzip 压缩失败", e))?;
+                let mut inner = (*w).finish().map_err(|e| io_err("gzip 压缩失败", e))?;
                 inner.flush().map_err(|e| io_err("写入文件失败", e))
             }
         }

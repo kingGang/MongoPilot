@@ -435,7 +435,7 @@ pub async fn install_update(app: AppHandle, path: String) -> Result<(), AppError
             .arg(&p)
             .spawn()
             .map_err(|e| AppError::InvalidInput(format!("打开安装包失败: {e}")))?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -456,7 +456,7 @@ pub async fn install_update(app: AppHandle, path: String) -> Result<(), AppError
             .arg(&dir)
             .spawn()
             .map_err(|e| AppError::InvalidInput(format!("打开下载目录失败: {e}")))?;
-        return Ok(());
+        Ok(())
     }
 }
 
